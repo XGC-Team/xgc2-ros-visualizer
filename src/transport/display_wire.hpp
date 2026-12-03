@@ -5,8 +5,8 @@
 namespace xgc2_ros_visualizer {
 // Validate array lengths before ROS deserialization. All integer lengths in
 // ROS1 serialization are little-endian uint32 and the entire wire payload is
-// capped by the existing display relay budget.
-constexpr std::size_t kMaxDisplayWireBytes = 1048576;
+// capped at 16 MiB to carry dense 3D polyhedron MarkerArrays losslessly.
+constexpr std::size_t kMaxDisplayWireBytes = 16777216;  // 16 MiB
 class WireCursor {
  public:
   WireCursor(const std::uint8_t* data, std::size_t size) : data_(data), remaining_(size) {}

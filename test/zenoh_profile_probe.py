@@ -25,6 +25,7 @@ def main(binary, peer_binary):
         probe.start_master()
         import rospy
         from geometry_msgs.msg import PoseStamped, TwistStamped, Twist
+        from foxglove_msgs.msg import SceneUpdate
         from mavros_msgs.msg import State, ExtendedState
         from nav_msgs.msg import Path
         from tf2_msgs.msg import TFMessage
@@ -80,6 +81,34 @@ def main(binary, peer_binary):
         time.sleep(.3)
         for index in range(8):
             require(not matched(index), 'remote input subscribed without a display consumer')
+        # A shared TF consumer indicates 3D demand. AR has explicit scene,
+        # height and per-robot path outputs; none of its inputs should start here.
+        raw_ar = rospy.Publisher('/raw/uav2', PoseStamped, queue_size=1)
+        def expect_sources(wanted, other_pose, local_ar, description):
+            def ready():
+                return ({i for i in range(8) if matched(i)} == wanted and
+                        (command2('status 0') == 'STATUS 0 1') == other_pose and
+                        bool(raw_ar.get_num_connections()) == local_ar)
+            wait(ready, description, 8)
+
+        view = rospy.Subscriber('/xgc/tf', TFMessage, collect_tf, queue_size=1)
+        three_d = {0, 2, 3, 5, 6, 7}
+        expect_sources(three_d, True, False, '3D-only view requested AR or missed a 3D source')
+        ar_scene = rospy.Subscriber('/xgc/scene_ar', SceneUpdate, lambda message: None, queue_size=1)
+        expect_sources(three_d | {1}, True, True, 'combined views did not request both input sets')
+        view.unregister()
+        expect_sources({1, 5}, False, True, 'AR labels need only aerial AR pose and ground pose')
+        ar_height = rospy.Subscriber('/xgc/uav_height_projection_ar', SceneUpdate, lambda message: None, queue_size=1)
+        wait(lambda: ar_height.get_num_connections(), 'AR height output unavailable')
+        ar_scene.unregister()
+        expect_sources({1}, False, True, 'AR height retained ground pose or released AR input')
+        view = rospy.Subscriber('/xgc/scene', SceneUpdate, lambda message: None, queue_size=1)
+        expect_sources(three_d | {1}, True, True, '3D reconnect lost the active AR view')
+        ar_height.unregister()
+        expect_sources(three_d, True, False, 'closing AR retained an AR source for a 3D view')
+        view.unregister()
+        expect_sources(set(), False, False, 'last viewer did not release all observation keys')
+        raw_ar.unregister()
         path_sub = rospy.Subscriber('/uav1/path', Path, paths.append, queue_size=10)
         wait(lambda: matched(0), 'member pose was not subscribed for its path', 8)
         require(not any(matched(index) for index in (1, 2, 3)), 'one path subscribed unused member inputs')

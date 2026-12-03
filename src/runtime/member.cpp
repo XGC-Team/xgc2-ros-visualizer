@@ -8,6 +8,7 @@
 #include <xgc2_ros_visualizer/source_history.hpp>
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <mutex>
 #include <stdexcept>
 #include <render/robots/fs150_uav_visualizer.hpp>
@@ -62,6 +63,52 @@ struct RobotInput {
   std::mutex mutex;
   RobotState state;
   SourceHistory path,ar_path;
+  SourceGate::Lease ar_lease;
+  ros::Time ar_clock, ar_floor;
+  std::chrono::steady_clock::time_point ar_received;
+
+  // Caller holds mutex. Keep the last admitted stamp across silence so replaying an
+  // identical sample on a paused clock cannot renew its steady-time freshness.
+  void clearAr(const ros::Time& now) {
+    state.ar.available=false;
+    if (ar_path.size) {
+      ar_path.size=ar_path.head=0;
+      ar_path.stamp=now;
+      ++ar_path.revision;
+    }
+  }
+  void arClock(const ros::Time& now) {
+    if (now < ar_clock) { clearAr(now); ar_floor=now; }
+    ar_clock=now;
+  }
+  bool freshArStamp(const ros::Time& stamp, const ros::Time& now, double timeout) const {
+    return !stamp.isZero() && stamp<=now && (now.toNSec()-stamp.toNSec()) <= timeout*1e9;
+  }
+  void observeAr(const geometry_msgs::PoseStamped& msg, const SourceGate::Lease& lease,
+                 const std::array<double,3>& offset, double timeout) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!lease->load() || ar_lease!=lease) return;
+    const auto now=ros::Time::now();
+    arClock(now);
+    if (!isWorldFixedFrame(msg.header.frame_id) || !finite(msg.pose) || !freshArStamp(msg.header.stamp,now,timeout)) {
+      clearAr(now); return;
+    }
+    if (msg.header.stamp<=ar_floor) return;
+    const auto pose=applyExperimentWorldOffsetOnce(msg.pose,offset);
+    if (!finite(pose)) { clearAr(now); return; }
+    ar_floor=msg.header.stamp;
+    ar_received=std::chrono::steady_clock::now();
+    auto& ar=state.ar;
+    ar.available=true; ar.frame=1; ar.pose=pose; ar.stamp=msg.header.stamp; ++ar.revision;
+    ar_path.append(ar.stamp,ar.pose);
+  }
+  void expireAr(double timeout) {
+    const auto now=ros::Time::now();
+    arClock(now);
+    if (state.ar.available && (!ar_lease || !ar_lease->load() || !freshArStamp(state.ar.stamp,now,timeout) ||
+        std::chrono::duration<double>(std::chrono::steady_clock::now()-ar_received).count()>timeout))
+      clearAr(now);
+  }
   void observeFlight(const mavros_msgs::State& message) {
     std::lock_guard<std::mutex> lock(mutex);
     state.armed=message.armed;state.state_available=true;
@@ -103,7 +150,7 @@ void Retraction::merge(Retraction&& other) {
 
 class Member::Impl {
  public:
-  explicit Impl(RobotProfile value) : profile(std::move(value)), input(new RobotInput) {
+  Impl(RobotProfile value,bool allow_ar) : profile(std::move(value)), ar_allowed(allow_ar), input(new RobotInput) {
     description.reset(new Description(profile));
     label_offsets.uav=label_offsets.scout=label_offsets.mecanum=profile.label_offset;
     if (!profile.hasScene()) return;
@@ -162,9 +209,43 @@ class Member::Impl {
               auto message=boost::make_shared<Message>();
               if (decodeMemberWire(bytes,size,message.get())) callback(typename Message::ConstPtr(message));
             }));
-      });
-      remote_demand->add(source,gate);
+      },remote->second.endpoint);
+      input_demand->add(source,gate);
     }
+  }
+  void subscribeAr(ros::NodeHandle node) {
+    auto data=input;
+    const auto offset=profile.world_offset;
+    const double timeout=profile.animation.pose_timeout;
+    const auto remote=profile.remote_sources.find("arPose");
+    const std::string endpoint=remote==profile.remote_sources.end() ? "" : remote->second.endpoint;
+    const std::string key=remote==profile.remote_sources.end() ? "" : remote->second.key;
+    if (endpoint.empty() && offset!=std::array<double,3>{} &&
+        node.resolveName(profile.ar_pose_topic)!=node.resolveName(profile.ar_pose_topic,false))
+      throw std::invalid_argument("AR raw tracker with world offset must bind its actual, unremapped topic");
+    auto open=[node,topic=profile.ar_pose_topic,endpoint,key,data,offset,timeout](const SourceGate::Lease& lease) mutable -> std::shared_ptr<void> {
+      {
+        std::lock_guard<std::mutex> lock(data->mutex);
+        if (!lease->load()) return {};
+        data->ar_lease=lease;
+        data->ar_clock=data->ar_floor=ros::Time::now();
+        data->clearAr(data->ar_clock);
+      }
+      if (!endpoint.empty()) {
+        return std::shared_ptr<ZenohInput>(ZenohInput::open(endpoint,key,kMaxMemberWireBytes,
+            [data,lease,offset,timeout](const std::uint8_t* bytes,std::size_t size) {
+              geometry_msgs::PoseStamped msg;
+              if (decodeMemberWire(bytes,size,&msg)) data->observeAr(msg,lease,offset,timeout);
+            }));
+      }
+      boost::function<void(const geometry_msgs::PoseStampedConstPtr&)> callback=
+          [data,lease,offset,timeout](const geometry_msgs::PoseStampedConstPtr& msg) {
+            data->observeAr(*msg,lease,offset,timeout);
+          };
+      return std::make_shared<ros::Subscriber>(
+          node.subscribe(topic,1,callback,ros::VoidConstPtr(),ros::TransportHints().tcpNoDelay()));
+    };
+    input_demand->add("arPose",std::make_shared<SourceGate>(std::move(open),endpoint));
   }
   void subscribe(InputPool& pool) {
     const auto& a=profile.animation;const std::string space=profile.rosNamespace();
@@ -182,14 +263,7 @@ class Member::Impl {
       if(record)data->path.append(value.stamp,path_pose);
     });
     if (!profile.ar_pose_topic.empty() || profile.remote_sources.count("arPose") != 0) {
-      const auto offset=profile.world_offset;
-      subscribeInput<geometry_msgs::PoseStamped>(node,"arPose",profile.ar_pose_topic,[data,offset](const geometry_msgs::PoseStampedConstPtr& msg) {
-        if (!finite(msg->pose)) return;
-        PoseValue value;value.available=true;value.frame=1;value.pose=applyExperimentWorldOffsetOnce(msg->pose,offset);value.stamp=msg->header.stamp;
-        if (!finite(value.pose)) return;
-        std::lock_guard<std::mutex> lock(data->mutex);value.revision=data->state.ar.revision+1;data->state.ar=value;
-        data->ar_path.append(value.stamp,value.pose);
-      });
+      subscribeAr(node);
     }
     if (kind==RobotModelKind::kFs150) {
       subscribeInput<mavros_msgs::State>(node,"state",space+"/mavros/state",[data](const mavros_msgs::StateConstPtr& msg) {
@@ -213,10 +287,14 @@ class Member::Impl {
     }
     if (profile.publication.paths) {
       auto advertisePath=[&](const std::string& topic,bool ar) {
-        ros::AdvertiseOptions options;options.init<nav_msgs::Path>(topic,1);options.latch=true;
-        if(remote_demand) {
-          auto token=std::make_shared<DemandToken>(std::make_shared<PathDemand>(remote_demand,ar));path_demand.push_back(token);
-          options.connect_cb=[token](const ros::SingleSubscriberPublisher& event){token->connect(event);};
+        ros::AdvertiseOptions options;options.init<nav_msgs::Path>(topic,1);options.latch=!ar;
+        if(input_demand) {
+          auto token=std::make_shared<DemandToken>([demand=input_demand,ar](int delta) { demand->path(ar,delta); });
+          path_demand.push_back(token);
+          options.connect_cb=[token,ar,refresh=ar_path_refresh](const ros::SingleSubscriberPublisher& event){
+            token->connect(event);
+            if (ar) refresh->store(true);
+          };
           options.disconnect_cb=[token](const ros::SingleSubscriberPublisher& event){token->disconnect(event);};
         }
         return node.advertise(options);
@@ -240,7 +318,8 @@ class Member::Impl {
     std::unique_lock<std::mutex> lock(input->mutex);
     auto& history=ar?input->ar_path:input->path;
     history.expire(context.now);
-    if(revision==history.revision)return;
+    const bool refresh=ar && ar_path_refresh->exchange(false);
+    if(revision==history.revision && !refresh)return;
     const SourceHistory snapshot=history;
     lock.unlock();
     auto& message=ar?ar_path_message:path_message;
@@ -315,7 +394,7 @@ class Member::Impl {
   void projectHeight(const TickContext& context,TickBatch& batch,const std::array<bool,kChannelCount>& due,const CanonicalPoseSample& canonical,const CanonicalPoseSample& ar,std::uint64_t revision,bool image) {
     if(profile.kind!=RateKind::Fs150||profile.height_projection_color.empty()) return;
     const auto channel=image?Channel::HeightProjectionAr:Channel::HeightProjection;
-    if(!due[static_cast<std::size_t>(channel)]) return;
+    if(!due[static_cast<std::size_t>(channel)] && !(image && (!ar.available || context.refresh_ar_height))) return;
     bool& present=image?height_ar_present:height_present;
     std::uint64_t& last_revision=image?height_ar_revision:height_revision;
     auto& entity=image?height_ar_entity:height_entity;
@@ -333,10 +412,15 @@ class Member::Impl {
   }
   void tickScene(const TickContext& context,TickBatch& batch,const std::array<bool,kChannelCount>& due) {
     const auto& now=context.now;const auto kind=profile.modelKind();
-    RobotState sample;{std::lock_guard<std::mutex> lock(input->mutex);sample=input->state;}
+    RobotState sample;
+    {
+      std::lock_guard<std::mutex> lock(input->mutex);
+      if (input->ar_lease) input->expireAr(profile.animation.pose_timeout);
+      sample=input->state;
+    }
     const auto canonical=sample.pose.sample(),ar=sample.ar.sample();
     auto pose=selectSlotVisualizationWorldPose(kind,canonical);
-    auto ar_pose=selectArIdentityWorldPose(kind,canonical,ar);
+    auto ar_pose=ar_allowed ? selectArIdentityWorldPose(kind,canonical,ar) : CanonicalWorldPose{};
     const auto& publication=profile.publication;
     const bool transforms=context.transforms&&publication.transforms;
     const bool scene=context.scene&&publication.scene;
@@ -346,7 +430,8 @@ class Member::Impl {
     if(!context.history_visible)suppressHistory(context,batch,markers_out);
     else history_suppressed=false;
     if(path_pub&&is(Channel::Path))publishHistory(context,false);
-    if(ar_path_pub&&is(Channel::ArPath))publishHistory(context,true);
+    if(ar_path_pub && context.history_visible && (is(Channel::ArPath) || !ar.available || ar_path_refresh->load()))
+      publishHistory(context,true);
     if(transforms&&is(Channel::PoseTf)) {
       if(pose.found&&sample.pose.revision!=pose_tf_revision) {
         const auto values=canonicalRobotPoseTransforms(kind,profile.scene_model,pose.pose,pose.stamp,profile.frame_id,label_offsets);
@@ -357,7 +442,11 @@ class Member::Impl {
         batch.transforms.transforms.push_back(canonicalArIdentityLabelTransform(kind,profile.scene_model,ar_pose.pose,ar_pose.stamp,profile.frame_id,label_offsets));ar_tf_revision=ar_revision;
       }
     }
-    if(scene&&ar_pose.found&&!ar_label_sent&&is(Channel::ArIdentity)) {
+    if (scene && !ar_pose.found && ar_label_sent) {
+      batch.scene_ar.deletions.push_back(deletion(sceneEntityPartID(kind,profile.id,SceneEntityPart::kArLabel),now));
+      ar_label_sent=false; batch.scene_ar_changed=true;
+    }
+    if(scene&&ar_pose.found&&!ar_label_sent&&(is(Channel::ArIdentity)||context.refresh_ar_identity)) {
       batch.scratch.markers.clear();batch.scratch.markers.push_back(identityLabelMarker(profile.scene_model,xgc2_ros_visualizer::robotFramePrefix(profile.scene_model)+"/label_ar",ar_pose.stamp));
       applyRobotMarkerLabel(&batch.scratch,0,kind,profile.rosNamespace());
       foxglove_msgs::SceneUpdate update;appendSceneEntityPart(kind,profile.id,SceneEntityPart::kArLabel,batch.scratch,0,ar_pose.stamp,profile.frame_id,profile.labelStyle(),&update);
@@ -395,6 +484,7 @@ class Member::Impl {
     }
   }
   RobotProfile profile;
+  const bool ar_allowed;
   RateOverrides overrides;
   std::shared_ptr<RobotInput> input;
   std::unique_ptr<Description> description;
@@ -403,10 +493,11 @@ class Member::Impl {
   std::unique_ptr<MecanumUgvVisualizer> mecanum;
   SceneLabelOffsets label_offsets;
   std::vector<ros::Subscriber> subscribers;
-  std::shared_ptr<MemberDemand> remote_demand;
+  std::shared_ptr<MemberDemand> input_demand;
   std::shared_ptr<SharedDemand> shared_demand;
   std::vector<std::shared_ptr<DemandToken>> path_demand;
   ros::Publisher path_pub,ar_path_pub;
+  const std::shared_ptr<std::atomic<bool>> ar_path_refresh{std::make_shared<std::atomic<bool>>(false)};
   nav_msgs::Path path_message,ar_path_message;
   visualization_msgs::Marker path_marker;
   std::uint64_t path_revision{0},ar_path_revision{0};
@@ -420,10 +511,12 @@ class Member::Impl {
   bool activated{false};
 };
 
-Member::Member(RobotProfile profile) : impl_(new Impl(std::move(profile))) {
+Member::Member(RobotProfile profile, Json::Value frozen_ar_input,bool ar_allowed)
+    : impl_(new Impl(std::move(profile),ar_allowed)), frozen_ar_input_(std::move(frozen_ar_input)) {
   for(auto& value:impl_->counts)value.store(0);
 }
 Member::~Member() = default;
+bool Member::arAllowed() const { return impl_->ar_allowed; }
 const RobotProfile& Member::profile() const { return impl_->profile; }
 const RateOverrides& Member::overrides() const { return impl_->overrides; }
 void Member::setOverrides(const RateOverrides& overrides) { impl_->overrides=overrides; }
@@ -442,7 +535,11 @@ void Member::activate(InputPool& pool, const std::shared_ptr<SharedDemand>& dema
   auto& p=*impl_;if(p.activated) throw std::logic_error("member already activated");
   p.activated=true;
   try {
-    if(!p.profile.remote_sources.empty()) {p.remote_demand=std::make_shared<MemberDemand>();p.shared_demand=demand;demand->add(p.remote_demand);}
+    if (!p.profile.remote_sources.empty() || !p.profile.ar_pose_topic.empty()) {
+      p.input_demand=std::make_shared<MemberDemand>(p.profile.modelKind()==RobotModelKind::kFs150,p.ar_allowed);
+      p.shared_demand=demand;
+      demand->add(p.input_demand);
+    }
     p.description->activate(pool);
     if(p.profile.hasScene()) p.subscribe(pool);
   } catch(...) {retire(ros::Time());throw;}
@@ -495,8 +592,8 @@ Retraction Member::retire(const ros::Time& now) {
   for(auto& subscriber:p.subscribers)subscriber.shutdown();
   for(auto& token:p.path_demand) token->close();
   p.path_demand.clear();
-  if(p.remote_demand) {p.shared_demand->remove(p.remote_demand);p.remote_demand->stop();}
-  p.remote_demand.reset();
+  if(p.input_demand) {p.shared_demand->remove(p.input_demand);p.input_demand->stop();}
+  p.input_demand.reset();
   p.shared_demand.reset();
   for(auto* publisher:{&p.path_pub,&p.ar_path_pub}) if(*publisher) {
     nav_msgs::Path empty;empty.header.frame_id=p.profile.frame_id;empty.header.stamp=now;publisher->publish(empty);

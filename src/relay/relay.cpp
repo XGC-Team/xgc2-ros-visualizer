@@ -21,11 +21,12 @@ bool due(bool sent, const std::chrono::steady_clock::time_point& last, std::chro
   return !sent || std::chrono::duration<double>(now - last).count() >= 1.0 / hz;
 }
 template<class Wire>
-bool publishDisplay(ros::Publisher& publisher, const boost::shared_ptr<Wire const>& raw, RelayStyle) {
+bool publishDisplay(ros::Publisher& publisher, const boost::shared_ptr<Wire const>& raw, RelayStyle, bool*) {
   publisher.publish(raw);
   return true;
 }
-bool publishDisplay(ros::Publisher& publisher, const DeclaredWire<nav_msgs::Path>::ConstPtr& raw, RelayStyle style) {
+bool publishDisplay(ros::Publisher& publisher, const DeclaredWire<nav_msgs::Path>::ConstPtr& raw, RelayStyle style,
+                    bool* fig11_line_visible) {
   if (style != RelayStyle::Fig11) {
     publisher.publish(raw);
     return true;
@@ -37,7 +38,7 @@ bool publishDisplay(ros::Publisher& publisher, const DeclaredWire<nav_msgs::Path
                                        static_cast<std::uint32_t>(raw->bytes.size()));
     ros::serialization::deserialize(stream,path);
   } catch (const ros::serialization::StreamOverrunException&) { return false; }
-  publisher.publish(makeFig11Prediction(path));
+  publisher.publish(makeFig11Prediction(path, fig11_line_visible));
   return true;
 }
 template<class Message> class TypedRelay final : public Relay {
@@ -78,7 +79,7 @@ template<class Message> class TypedRelay final : public Relay {
         if (!input->subscriber) throw std::runtime_error("cannot open local display input: "+spec.source);
       }
       return input;
-    }));
+    }), spec.zenoh_endpoint);
     ros::AdvertiseOptions options;
     if (spec.style == RelayStyle::Fig11) options.init<visualization_msgs::MarkerArray>(spec.topic,1);
     else options.template init<Wire>(spec.topic,1);
@@ -94,17 +95,17 @@ template<class Message> class TypedRelay final : public Relay {
   bool publish(const Rates& rates,std::chrono::steady_clock::time_point now,double prediction_max_hz,const ros::Time&) override {
     if (!due(sent_, last_, now, relayPublishHz(rates, spec_, prediction_max_hz))) return false;
     auto input=std::static_pointer_cast<Input>(gate_->current());
-    if (!input) return false;
+    if (!input) { fig11_line_visible_=false; return false; }
     typename Wire::ConstPtr message;
     { std::lock_guard<std::mutex> lock(input->latest->mutex); message.swap(input->latest->message); }
     if (!message) return false;
     if (snapshot_type_ && published_message_ &&
         sameWorldSnapshot(message->bytes, published_message_->bytes)) return false;
-    if (!publishDisplay(publisher_,message,spec_.style)) return false;
+    if (!publishDisplay(publisher_,message,spec_.style,&fig11_line_visible_)) return false;
     if (snapshot_type_) published_message_=message;
     last_=now; sent_=true; ++count_;return true;
   }
-  void stop() override { gate_->stop(); publisher_.shutdown(); }
+  void stop() override { fig11_line_visible_=false; gate_->stop(); publisher_.shutdown(); }
   std::uint64_t count() const override { return count_.load(); }
  private:
   RelayConfig spec_;
@@ -116,6 +117,7 @@ template<class Message> class TypedRelay final : public Relay {
   std::atomic<std::uint64_t> count_{0};
   std::chrono::steady_clock::time_point last_{};
   bool sent_{false};
+  bool fig11_line_visible_{false};
 };
 // Marker and MarkerArray cannot keep one latest message: a later ADD of another
 // id would drop a DELETE. The callback only updates the bounded coalescer.
@@ -175,7 +177,7 @@ class MarkerRelay final : public Relay {
         if (!input->subscriber) throw std::runtime_error("cannot open local display input: "+spec.source);
       }
       return input;
-    }));
+    }), spec.zenoh_endpoint);
     ros::AdvertiseOptions options;
     if (array_) options.init<visualization_msgs::MarkerArray>(spec.topic,1);
     else options.init<visualization_msgs::Marker>(spec.topic,1);

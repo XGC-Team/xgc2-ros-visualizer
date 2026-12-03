@@ -1,4 +1,5 @@
 #include "server.hpp"
+#include "../transport/source_open_queue.hpp"
 #include <xgc2_ros_visualizer/instance_input.hpp>
 #include <algorithm>
 #include <chrono>
@@ -186,6 +187,7 @@ void Server::stop() {
   input_.stop();
   for(auto& item:instances_)item.second->deactivate();
   instances_.clear();replaceSnapshot();
+  SourceOpenQueue::instance().drain();
 }
 void Server::rethrowFailure() {std::lock_guard<std::mutex> lock(failure_mutex_);if(failure_)std::rethrow_exception(failure_);}
 bool Server::ready() const {return !stopping_.load();}

@@ -207,20 +207,38 @@ TEST(InstanceInput, FrozenModeSourceOffsetAndNumericPaletteParity) {
     const auto& first=spec.robots.at("uav10");const auto& second=spec.robots.at("uav2");
     EXPECT_EQ(first.height_projection_color,"#123456");EXPECT_EQ(second.height_projection_color,"#abcdef");
     EXPECT_EQ(second.ar_pose_topic,"/frozen/simulation/uav2");
-    EXPECT_DOUBLE_EQ(second.world_offset[2],std::string(mode)=="physical"?3:0);
+    EXPECT_DOUBLE_EQ(second.world_offset[2],0); // no frozen raw tracker owns this topic
     EXPECT_EQ(second.ar_path_topic,"ar_path");
   }
   value["robots"][0].removeMember("hybridSource");EXPECT_THROW(projectInstanceInput(value),std::invalid_argument);
   value["robots"][0]["hybridSource"]="physical";
   auto physical=projectInstanceInput(value);EXPECT_EQ(physical.robots.at("uav10").ar_pose_topic,"/frozen/simulation/uav10");
-  EXPECT_DOUBLE_EQ(physical.robots.at("uav10").world_offset[2],3);
+  EXPECT_DOUBLE_EQ(physical.robots.at("uav10").world_offset[2],0);
   value["context"]["runMode"]="simulation";value["context"]["scene"]["simulator"]="gazebo";
   value["context"]["robots"][0]["profile"]["parameters"]["mocap_rigid_body"]="uav10";
   value["context"]["robots"][1]["profile"]["parameters"]["mocap_rigid_body"]="uav2";
   auto gazebo=projectInstanceInput(value);EXPECT_EQ(gazebo.robots.at("uav10").ar_pose_topic,"/vrpn_client_node/uav10/pose");
   EXPECT_DOUBLE_EQ(gazebo.robots.at("uav10").world_offset[2],0);
-  value["context"]["runMode"]="physical";value["context"]["localizationOffset"]["z"]="invalid";
+  value["context"]["runMode"]="physical";
+  auto& raw=value["context"]["robots"][0]["profile"]["parameters"];
+  raw["localization_pose_topic"]="/tracker/uav10/pose"; raw["mocap_source_root"]="/tracker";
+  value["context"]["localizationOffset"]["z"]="invalid";
   EXPECT_THROW(projectInstanceInput(value),std::invalid_argument);
+}
+TEST(InstanceInput, DefaultUavPaletteMatchesApprovedPaperPalette) {
+  auto value=envelope();
+  const std::vector<std::string> expected{
+      "#0072b2","#1f7fb8","#2d8875","#009e73","#56b4e9","#3f7a2d","#42647f","#00659e"};
+  for(int slot=9;slot>=1;--slot) {
+    const std::string name="uav"+std::to_string(slot);
+    addRobot(value,fullRobot(name),"px4-multirotor.xsim.ros","/frozen/simulation/"+name);
+  }
+  const auto spec=projectInstanceInput(value);
+  ASSERT_EQ(spec.robots.size(),9U);
+  for(int slot=1;slot<=9;++slot) {
+    const std::string name="uav"+std::to_string(slot);
+    EXPECT_EQ(spec.robots.at(name).height_projection_color,expected[static_cast<std::size_t>(slot-1)%expected.size()])<<name;
+  }
 }
 TEST(InstanceInput, NoneSimulatorUsesTheFrozenDirectPoseForBothTopics) {
   auto value=envelope();
@@ -294,11 +312,10 @@ TEST(InstanceInput, FrozenHilRemoteArSourceWinsWithoutLocalOrCameraFallback) {
   const auto& remote_wins=remote_spec.robots.at("uav3");
   EXPECT_TRUE(remote_wins.ar_pose_topic.empty());
   EXPECT_EQ(remote_wins.remote_sources.at("arPose").key,hil.remote_sources.at("arPose").key);
-  // The explicitly authored transform is applied once, never replaced by the
-  // frozen Session localization offset.
+  // A physical remote world measurement already owns its transform.
   auto explicit_offset=value;
   explicit_offset["settings"]["robotProfiles"]["uav3"]["state"]["worldOffset"]=parseJson("[0.5,0,0]");
-  EXPECT_DOUBLE_EQ(projectInstanceInput(explicit_offset).robots.at("uav3").world_offset[0],0.5);
+  EXPECT_DOUBLE_EQ(projectInstanceInput(explicit_offset).robots.at("uav3").world_offset[0],0.0);
   value["settings"]["robotProfiles"]["uav3"]["state"]["sources"]["arPose"]["key"]="run/*";
   EXPECT_THROW(projectInstanceInput(value),std::invalid_argument); // never fall back to ROS
 }
@@ -399,10 +416,78 @@ TEST(InstanceInput, PhysicalZenohCanonicalPoseDoesNotApplyTheWorldOffsetTwice) {
   const auto canonical=projectInstanceInput(value).robots.at("uav1");
   EXPECT_EQ(canonical.ar_pose_topic,"/uav1/pose");
   EXPECT_DOUBLE_EQ(canonical.world_offset[0],0.0);
-  // A distinct explicitly authored raw topic keeps its old transform.
-  value["settings"]["robotProfiles"]["uav1"]["state"]["arPoseTopic"]="/calibration/raw/pose";
-  EXPECT_DOUBLE_EQ(projectInstanceInput(value).robots.at("uav1").world_offset[0],1.25);
+  for (const char* field:{"zenoh_endpoint","localization_source"}) {
+    auto partial=value;
+    auto& parameters=partial["context"]["robots"][0]["profile"]["parameters"];
+    parameters["localization_pose_topic"]="/tracker/rigid/pose";
+    parameters["mocap_source_root"]="/tracker"; parameters["mocap_rigid_body"]="rigid";
+    parameters.removeMember(field);
+    EXPECT_THROW(projectInstanceInput(partial),std::invalid_argument);
+    parameters["localization_pose_topic"]="/station/projected_alias";
+    const auto resolved=projectInstanceInput(partial).robots.at("uav1");
+    EXPECT_EQ(resolved.ar_pose_topic,"/station/projected_alias");
+    EXPECT_DOUBLE_EQ(resolved.world_offset[0],0.0);
+  }
+  // Saved raw/remote selectors cannot shadow this member's projector, even if
+  // the frozen topic is itself a published alias or uses a raw-looking name.
+  params["localization_pose_topic"]="/station/projected_alias";
+  params["mocap_source_root"]="/calibration/raw"; params["mocap_rigid_body"]="rigid";
+  value["settings"]["robotProfiles"]["uav1"]["state"]["arPoseTopic"]="/calibration/raw/rigid/pose";
+  EXPECT_EQ(projectInstanceInput(value).robots.at("uav1").ar_pose_topic,"/station/projected_alias");
+  auto& state=value["settings"]["robotProfiles"]["uav1"]["state"];
+  state["sources"]["arPose"]["connect"]="udp/localhost:17447";state["sources"]["arPose"]["key"]="stale/ar";
+  state["worldOffset"]=parseJson("[7,8,9]");
+  const auto selected=projectInstanceInput(value).robots.at("uav1");
+  EXPECT_EQ(selected.remote_sources.count("arPose"),0u);
+  EXPECT_EQ(selected.ar_pose_topic,"/station/projected_alias");
+  EXPECT_DOUBLE_EQ(selected.world_offset[0],0.0);
 }
+TEST(InstanceInput, UnboundArRequiresSlotWhileSimulatedMembersRetainTheirTransform) {
+  auto value=envelope();
+  addRobot(value,fullRobot("uav1"));
+  value["settings"]["robotProfiles"]["uav1"]["state"]["worldOffset"]=parseJson("[1,2,3]");
+  // A pure simulation and a frozen simulated slot in a hybrid run both support authored coordinates.
+  for (const char* mode:{"simulation","hybrid"}) {
+    value["context"]["runMode"]=mode;
+    auto spec=projectInstanceInput(value);
+    EXPECT_DOUBLE_EQ(spec.robots.at("uav1").world_offset[2],3.);
+    auto member=spec.robots.at("uav1");
+    member.id="uav2"; member.scene_model="uav2";
+    spec.robots.emplace(member.id,member);
+    if (std::string(mode)=="hybrid") {
+      EXPECT_THROW(checkInstance(spec),std::invalid_argument);
+      auto& unbound=spec.robots.at("uav2");
+      unbound.world_offset={};
+      EXPECT_THROW(checkInstance(spec),std::invalid_argument);
+      unbound.ar_pose_topic.clear();
+      unbound.ar_path_topic.clear();
+      spec.robots.at("uav1").ar_pose_topic="/another/slot/pose";
+      EXPECT_THROW(checkInstance(spec),std::invalid_argument);
+      spec.robots.at("uav1").ar_pose_topic=member.ar_pose_topic;
+    }
+    EXPECT_NO_THROW(checkInstance(spec));
+  }
+}
+
+TEST(InstanceInput, HybridGroundArIdentityRequiresItsOwnPoseSource) {
+  auto value=envelope();
+  addRobot(value,ground("ugv3"),"scout-mini.xsim.ros");
+  value["context"]["runMode"]="hybrid";
+  auto spec=projectInstanceInput(value);
+  auto& member=spec.robots.at("ugv3");
+  member.scene_model="ugv3";
+  EXPECT_NO_THROW(checkInstance(spec));
+  EXPECT_TRUE(spec.permitsAr(member));
+  member.pose_topic="/another/slot/pose";
+  EXPECT_NO_THROW(checkInstance(spec)); // ordinary 3D pose can still be edited
+  EXPECT_FALSE(spec.permitsAr(member));
+  value["context"]["robots"].clear();
+  auto unbound=projectInstanceInput(value);
+  EXPECT_FALSE(unbound.permitsAr(unbound.robots.at("ugv3")));
+  value["context"]["runMode"]="simulation";
+  EXPECT_EQ(diffInstance(projectInstanceInput(value),unbound).rebuilt,(std::vector<std::string>{"ugv3"}));
+}
+
 TEST(InstanceInput, FrozenLocalAndSimulationSourcesKeepTheirOwnProvenance) {
   const auto captured=hilInput();
   auto physical=captured;
@@ -422,7 +507,7 @@ TEST(InstanceInput, FrozenLocalAndSimulationSourcesKeepTheirOwnProvenance) {
   physical["context"]["robots"][0]["profile"]["parameters"].removeMember("mocap_source_root");
   EXPECT_THROW(projectInstanceInput(physical),std::invalid_argument); // no invented identity
   physical["settings"]["robotProfiles"]["uav3"]["state"]["arPoseTopic"]="/explicit/mocap/pose";
-  EXPECT_EQ(projectInstanceInput(physical).robots.at("uav3").ar_pose_topic,"/explicit/mocap/pose");
+  EXPECT_THROW(projectInstanceInput(physical),std::invalid_argument); // unbound physical alias
   auto simulation=captured;
   simulation["robots"]=Json::Value(Json::arrayValue);
   simulation["robots"].append(captured["robots"][0]);
@@ -574,9 +659,9 @@ TEST(InstanceDiff, OnlyTheRobotsWhoseProfileDiffersAreRebuilt) {
   value=fleet();value["robots"].resize(2);
   change=diffInstance(base,projectInstanceInput(value));
   EXPECT_EQ(change.removed,(std::vector<std::string>{"ugv3","ugv4"}));EXPECT_EQ(change.unchanged.size(),2U);
-  // The same Robot with a new AR source (physical to simulation) is a new profile.
+  // A mode change binds each physical AR source, including the ground identity pose.
   value=fleet();value["context"]["runMode"]="physical";
-  EXPECT_EQ(diffInstance(base,projectInstanceInput(value)).rebuilt,(std::vector<std::string>{"uav1","uav2"}));
+  EXPECT_EQ(diffInstance(base,projectInstanceInput(value)).rebuilt,(std::vector<std::string>{"uav1","uav2","ugv3","ugv4"}));
 }
 TEST(InstanceDiff, SceneSwitchesBoundaryAndRelaysAreNotRobotRebuilds) {
   const auto base=projectInstanceInput(fleet());

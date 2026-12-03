@@ -100,10 +100,21 @@ def main(binary, sender_root, sdk_site):
         # Both clients use the same already-started router; no display subscription exists yet.
         time.sleep(1.5)
         require(sender.poll() is None, 'sender could not connect without a display consumer')
+        source_topics = {topic for topic, _ in mappings}
+        def active_sender_inputs():
+            code, _, state = xmlrpc.client.ServerProxy(robot_uri).getSystemState('/interop')
+            require(code == 1, 'robot ROS registry unavailable')
+            return {topic for topic, nodes in state[1]
+                    if topic in source_topics and '/onboard_telemetry' in nodes}
+
+        require(not active_sender_inputs(), 'idle display activated sender inputs')
+        tf_sub = rospy.Subscriber('/xgc/tf', TFMessage, read_tf, queue_size=10)
+        three_d_inputs = {mappings[i][0] for i in (0, 2, 3)}
+        wait(lambda: active_sender_inputs() == three_d_inputs,
+             '3D-only view must subscribe to ordinary display inputs only')
         path_sub = rospy.Subscriber('/uav1/path', Path, paths.append, queue_size=1)
         ar_sub = rospy.Subscriber('/uav1/ar_path', Path, ar_paths.append, queue_size=1)
         pred_sub = rospy.Subscriber('/xgc/display/uav1/alg/prediction', Path, predictions.append, queue_size=1)
-        tf_sub = rospy.Subscriber('/xgc/tf', TFMessage, read_tf, queue_size=10)
         receipt = os.path.join(probe.work, 'prediction-wire.hex')
         pub = subprocess.Popen([sys.executable, __file__, '--emit', receipt], env=env,
                                stdout=probe.logfile, stderr=probe.logfile, start_new_session=True)
@@ -124,10 +135,15 @@ def main(binary, sender_root, sdk_site):
             except FileNotFoundError: return False
         wait(saw_source_bytes, 'prediction ROS bytes changed in transit', 5)
         require(probe.server.poll() is None, 'visualizer exited')
+        ar_sub.unregister()
+        wait(lambda: active_sender_inputs() == three_d_inputs | {mappings[4][0]},
+             'closing AR did not release its sender input independently')
+        pred_sub.unregister(); path_sub.unregister(); tf_sub.unregister()
+        wait(lambda: not active_sender_inputs(), 'idle display retained sender input subscriptions')
+        require(sender.poll() is None, 'sender exited before idle demand was verified')
         sender.send_signal(signal.SIGINT); sender.wait(timeout=8)
         require(sender.returncode == 0, 'product sender did not shut down')
         probe.rpc('DELETE', '/v1/instances/interop')
-        path_sub.unregister(); ar_sub.unregister(); pred_sub.unregister(); tf_sub.unregister()
         require(probe.stop() == 0, 'visualizer did not stop')
         print('PASS: Python Zenoh 1.10.2 product sender -> shared router -> C 1.10.2 visualizer, isolated ROS masters')
     except Exception:

@@ -77,6 +77,34 @@ class MemberRotor : public ::testing::Test {
   Counters totals;
 };
 
+TEST(MemberAr, PausedClockSilenceAndRetiredCallbacksCannotResurrectAnOldPose) {
+  ros::Time::init();
+  ros::Time::setNow(ros::Time(10));
+  RobotInput input;
+  auto first=std::make_shared<std::atomic<bool>>(true);
+  auto next=std::make_shared<std::atomic<bool>>(true);
+  input.ar_lease=first;
+  geometry_msgs::PoseStamped msg;
+  msg.header.frame_id="world"; msg.header.stamp=ros::Time(10); msg.pose.orientation.w=1.;
+  input.observeAr(msg,first,{},.5);
+  EXPECT_TRUE(input.state.ar.available);
+  input.ar_received-=std::chrono::seconds(1);
+  input.expireAr(.5);
+  EXPECT_FALSE(input.state.ar.available);
+  EXPECT_EQ(input.ar_path.size,0u);
+  input.observeAr(msg,first,{},.5);  // Same timestamp during a paused clock.
+  EXPECT_FALSE(input.state.ar.available);
+  first->store(false);
+  input.ar_lease=next;
+  ros::Time::setNow(ros::Time(11));
+  msg.header.stamp=ros::Time(11);
+  input.observeAr(msg,first,{},.5);
+  EXPECT_FALSE(input.state.ar.available);
+  input.observeAr(msg,next,{},.5);
+  EXPECT_TRUE(input.state.ar.available);
+  ros::Time::init();
+}
+
 TEST_F(MemberRotor, PhysicalArmedFactAdvancesWithSourceSixSecondsBehind) {
   Member member(frozenProfile("uav3"));
   const auto input=MemberTestAccess::input(member);

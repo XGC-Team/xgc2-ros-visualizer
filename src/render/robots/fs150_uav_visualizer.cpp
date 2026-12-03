@@ -277,10 +277,11 @@ void Fs150UavVisualizer::addPathMarker(const UavVisualState& state, const ModelV
     marker.action = visualization_msgs::Marker::ADD;
     assignPathHistoryPoints(visual.path, &marker.points);
     marker.scale.x = 0.018;
+    // Aligned with paper plan.mid (#0072b2) and proposed_hero_uav opacity (0.90).
     marker.color.r = 0.0;
-    marker.color.g = 0.55;
-    marker.color.b = 1.0;
-    marker.color.a = 1.0;
+    marker.color.g = 114.0 / 255.0;
+    marker.color.b = 178.0 / 255.0;
+    marker.color.a = 0.90;
     markers->markers.push_back(std::move(marker));
 }
 

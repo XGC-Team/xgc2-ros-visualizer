@@ -105,7 +105,7 @@ void copySection(const nav_msgs::Path& path, const std::vector<double>& cumulati
 
 }  // namespace
 
-visualization_msgs::MarkerArray makeFig11Prediction(const nav_msgs::Path& path) {
+visualization_msgs::MarkerArray makeFig11Prediction(const nav_msgs::Path& path, bool* line_visible) {
   const auto& profile = recordedPredictionStyle();
   auto result = profile.template_markers;
   for (auto& marker : result.markers)
@@ -113,12 +113,24 @@ visualization_msgs::MarkerArray makeFig11Prediction(const nav_msgs::Path& path) 
 
   std::vector<double> cumulative;
   cumulative.reserve(path.poses.size());
-  if (!cumulativeDistances(path, cumulative)) return result;
+  if (!cumulativeDistances(path, cumulative)) {
+    if (line_visible != nullptr) *line_visible = false;
+    return result;
+  }
   auto& stop = result.markers[5];
   stop.action = Marker::ADD;
   stop.points.push_back(path.poses.back().pose.position);
   const double length = cumulative.back();
-  if (length < profile.minimumArcLength) return result;
+  const double hide_threshold = 0.5 * profile.minimumArcLength;
+  bool show_lines = false;
+  if (line_visible != nullptr) {
+    show_lines = *line_visible ? (length >= hide_threshold) : (length >= profile.minimumArcLength);
+    if (!(length > 0.0)) show_lines = false;
+    *line_visible = show_lines;
+  } else {
+    show_lines = (length >= profile.minimumArcLength) && (length > 0.0);
+  }
+  if (!show_lines) return result;
 
   // Color the recorded polyline. Insert only the two band crossings, so the
   // display never shortcuts a corner or changes the original Path terminal.
@@ -131,6 +143,10 @@ visualization_msgs::MarkerArray makeFig11Prediction(const nav_msgs::Path& path) 
     joint.points.push_back(result.markers[i].points.back());
   }
   return result;
+}
+
+visualization_msgs::MarkerArray makeFig11Prediction(const nav_msgs::Path& path) {
+  return makeFig11Prediction(path, nullptr);
 }
 
 }  // namespace xgc2_ros_visualizer

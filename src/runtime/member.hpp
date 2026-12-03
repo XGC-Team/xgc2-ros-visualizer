@@ -38,6 +38,7 @@ struct TickContext {
   Counters& totals;
   double history_max_rate_hz;
   bool history_visible;
+  bool refresh_ar_identity{false},refresh_ar_height{false};
 };
 
 // The messages one tick collects from all robots; the instance publishes each
@@ -78,12 +79,14 @@ struct Retraction {
 // the scheduler can no longer reach.
 class Member {
  public:
-  explicit Member(RobotProfile profile);
+  explicit Member(RobotProfile profile,Json::Value frozen_ar_input=Json::Value(),bool ar_allowed=true);
   ~Member();
   Member(const Member&) = delete;
   Member& operator=(const Member&) = delete;
 
   const RobotProfile& profile() const;
+  bool arAllowed() const;
+  const Json::Value& frozenArInput() const { return frozen_ar_input_; }
   const RateOverrides& overrides() const;
   void setOverrides(const RateOverrides& overrides);
   void activate(InputPool& pool, const std::shared_ptr<SharedDemand>& demand);
@@ -103,6 +106,7 @@ class Member {
   friend struct MemberTestAccess;
   class Impl;
   std::unique_ptr<Impl> impl_;
+  const Json::Value frozen_ar_input_;
 };
 
 } // namespace xgc2_ros_visualizer

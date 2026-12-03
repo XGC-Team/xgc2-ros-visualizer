@@ -125,6 +125,10 @@ TEST(Fs150Path, GroundAndTakeoffZMatchWorldPose) {
     ASSERT_GE(path->points.size(), 2U);
     EXPECT_DOUBLE_EQ(path->points.back().z, 0.15);
     EXPECT_EQ(path->header.frame_id, "world");
+    EXPECT_NEAR(path->color.r, 0.0, 1.0e-6);
+    EXPECT_NEAR(path->color.g, 114.0 / 255.0, 1.0e-6);
+    EXPECT_NEAR(path->color.b, 178.0 / 255.0, 1.0e-6);
+    EXPECT_NEAR(path->color.a, 0.90, 1.0e-6);
 
     state.stamp = ros::Time(3, 0);
     state.pose.position.z = 1.5;

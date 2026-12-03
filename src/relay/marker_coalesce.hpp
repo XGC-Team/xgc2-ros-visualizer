@@ -38,8 +38,8 @@ namespace xgc2_ros_visualizer {
 //
 // Bounds. At most kMaxKeys pending (ns, id) entries, kMaxKeys published ids,
 // and kMaxMessageBytes of pending ADD payload (points, colors, text,
-// mesh_resource). kMaxMessageBytes is the existing display-budget
-// maxMessageBytes contract, 1 MiB, the same value as simpleLidarMaxMessageBytes.
+// mesh_resource). Raised to 16 MiB so lossless dense 3D polyhedron MarkerArrays
+// (e.g., 1.8–2.5 MiB real-time convex hulls) pass without namespace-wipe drops.
 //
 // Overflow policy.
 //   - A key-count or payload-byte overflow is namespace-local. The namespace
@@ -68,7 +68,7 @@ class MarkerCoalescer {
  public:
   static const std::size_t kMaxKeys = 4096;
   static const std::size_t kMaxBarriers = 32;
-  static const std::size_t kMaxMessageBytes = 1048576;
+  static const std::size_t kMaxMessageBytes = 16777216;  // 16 MiB
 
   void ingest(const visualization_msgs::Marker& marker, ros::Time now = ros::Time());
   void ingest(const visualization_msgs::MarkerArray& array, ros::Time now = ros::Time()) {

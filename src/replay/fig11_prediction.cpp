@@ -43,6 +43,7 @@ void replayTopics(int argc, char** argv) {
   struct Layer {
     ros::Publisher output;
     std_msgs::Header previous;
+    bool line_visible = false;
   };
   std::vector<Layer> layers;
   layers.reserve(argc - 2);
@@ -59,7 +60,7 @@ void replayTopics(int argc, char** argv) {
     subscriptions.push_back(node.subscribe<nav_msgs::Path>(spec.source, 1,
         [&layer](const nav_msgs::Path::ConstPtr& path) {
           if (ros::serialization::serializationLength(*path) > kMaxDisplayWireBytes) return;
-          layer.output.publish(makeFig11Prediction(*path));
+          layer.output.publish(makeFig11Prediction(*path, &layer.line_visible));
           layer.previous = path->header;
         }));
   }
@@ -72,7 +73,7 @@ void replayTopics(int argc, char** argv) {
             nav_msgs::Path empty;
             empty.header = layer.previous;
             empty.header.stamp = now->clock;
-            layer.output.publish(makeFig11Prediction(empty));
+            layer.output.publish(makeFig11Prediction(empty, &layer.line_visible));
             layer.previous = {};
           }
         }

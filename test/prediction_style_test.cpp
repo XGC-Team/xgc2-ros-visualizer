@@ -54,7 +54,8 @@ TEST(Fig11Prediction, PreservesFrameStampsAndExactEndpointAndUsesAuthorGeometry)
   EXPECT_DOUBLE_EQ(m[0].scale.x, 0.042);
   EXPECT_DOUBLE_EQ(m[1].scale.x, 0.042 * 1.14);
   EXPECT_DOUBLE_EQ(m[2].scale.x, 0.042 * 1.06);
-  EXPECT_DOUBLE_EQ(m[5].scale.x, 2.05 * 0.064);
+  EXPECT_DOUBLE_EQ(m[5].scale.x, 1.025 * 0.064);
+  EXPECT_DOUBLE_EQ(m[5].scale.x, 0.0656);
   EXPECT_DOUBLE_EQ(m[0].points.back().z, 3.2);
   EXPECT_DOUBLE_EQ(m[1].points.back().z, 5.4);
   EXPECT_EQ(m[0].points[0], path.poses[0].pose.position);
@@ -120,4 +121,77 @@ TEST(Fig11Prediction, DeletesStaleMarkersForAbsentOrInvalidPathsAndKeepsOnlyShor
   for (std::size_t i = 0; i < 5; ++i) EXPECT_EQ(short_path.markers[i].action, Marker::DELETE);
   EXPECT_EQ(short_path.markers[5].action, Marker::ADD);
   EXPECT_EQ(short_path.markers[5].points.front(), path.poses.back().pose.position);
+}
+
+TEST(Fig11Prediction, SchmittTriggerHysteresisPreventsMinimumArcLengthFlicker) {
+  auto pathOfLength = [](double length) {
+    nav_msgs::Path path;
+    path.header.frame_id = "map";
+    path.header.stamp.sec = 42;
+    geometry_msgs::PoseStamped pose;
+    pose.header = path.header;
+    path.poses.push_back(pose);
+    pose.pose.position.x = length;
+    path.poses.push_back(pose);
+    return path;
+  };
+  auto expectLines = [](const visualization_msgs::MarkerArray& overlay, int action) {
+    ASSERT_EQ(overlay.markers.size(), 6u);
+    for (std::size_t i = 0; i < 5; ++i) EXPECT_EQ(overlay.markers[i].action, action) << "marker " << i;
+    EXPECT_EQ(overlay.markers[5].action, Marker::ADD);
+    EXPECT_DOUBLE_EQ(overlay.markers[5].scale.x, 0.0656);
+    EXPECT_DOUBLE_EQ(overlay.markers[5].scale.y, 0.0656);
+    EXPECT_DOUBLE_EQ(overlay.markers[5].scale.z, 0.0656);
+  };
+
+  bool line_visible = false;
+
+  // Starts hidden: 0.045 m (< 0.06 m) stays hidden.
+  expectLines(makeFig11Prediction(pathOfLength(0.045), &line_visible), Marker::DELETE);
+  EXPECT_FALSE(line_visible);
+
+  // 0.065 m (>= 0.06 m) turns lines visible.
+  const auto shown = makeFig11Prediction(pathOfLength(0.065), &line_visible);
+  expectLines(shown, Marker::ADD);
+  EXPECT_TRUE(line_visible);
+  EXPECT_DOUBLE_EQ(shown.markers[2].points.back().x, 0.065);
+
+  // 0.045 m (in [0.03, 0.06) deadband) stays visible with ordered band cuts.
+  const auto held = makeFig11Prediction(pathOfLength(0.045), &line_visible);
+  expectLines(held, Marker::ADD);
+  EXPECT_TRUE(line_visible);
+  EXPECT_DOUBLE_EQ(held.markers[0].points.back().x, 0.62 * 0.045);
+  EXPECT_DOUBLE_EQ(held.markers[1].points.back().x, 0.84 * 0.045);
+  EXPECT_DOUBLE_EQ(held.markers[2].points.back().x, 0.045);
+  EXPECT_EQ(held.markers[0].points.back(), held.markers[1].points.front());
+  EXPECT_EQ(held.markers[1].points.back(), held.markers[2].points.front());
+
+  // 0.030 m (exact 0.5 * 0.06 m lower boundary) stays visible cleanly.
+  const auto at_lower = makeFig11Prediction(pathOfLength(0.030), &line_visible);
+  expectLines(at_lower, Marker::ADD);
+  EXPECT_TRUE(line_visible);
+  EXPECT_DOUBLE_EQ(at_lower.markers[2].points.back().x, 0.030);
+
+  // 0.025 m (< 0.03 m) hides lines while preserving stop cube.
+  expectLines(makeFig11Prediction(pathOfLength(0.025), &line_visible), Marker::DELETE);
+  EXPECT_FALSE(line_visible);
+
+  // 0.045 m while hidden stays hidden.
+  expectLines(makeFig11Prediction(pathOfLength(0.045), &line_visible), Marker::DELETE);
+  EXPECT_FALSE(line_visible);
+
+  // 0.065 m turns lines visible again.
+  expectLines(makeFig11Prediction(pathOfLength(0.065), &line_visible), Marker::ADD);
+  EXPECT_TRUE(line_visible);
+
+  // Invalid / empty path resets state to false and emits all-DELETE.
+  nav_msgs::Path invalid;
+  invalid.header.frame_id = "map";
+  const auto cleared = makeFig11Prediction(invalid, &line_visible);
+  EXPECT_FALSE(line_visible);
+  for (const auto& m : cleared.markers) EXPECT_EQ(m.action, Marker::DELETE);
+
+  // Passing nullptr behaves identically to the stateless 1-argument overload.
+  expectLines(makeFig11Prediction(pathOfLength(0.045), nullptr), Marker::DELETE);
+  expectLines(makeFig11Prediction(pathOfLength(0.065), nullptr), Marker::ADD);
 }

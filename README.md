@@ -4,6 +4,7 @@
 `xgc2_ros_visualizer_node`, and the canonical catkin package
 `xgc2_ros_visualizer`. A server owns a fixed input pool (default 2, maximum 32
 workers), one publication scheduler, and a bounded XRPC Unix HTTP control loop plus one fixed domain worker.
+Two shared workers open and retract demand-gated inputs.
 Robots, descriptions and relays are instance data. Adding robots does not create
 application threads, helper processes or `robot_state_publisher` children.
 Core starts it through its process definition, discovers the service with
@@ -96,9 +97,9 @@ is preserved during cleanup.
 
 ## Data and publication rates
 
-Local ROS subscriptions remain active until their instance is deleted or the server
-stops, regardless of Viewer connections. Remote display subscriptions follow
-output demand as described below. ROS input queues are size 1. Callbacks
+The FS150 local ROS AR pose follows AR output demand. Other local member inputs
+remain subscribed for the lifetime of the instance. Remote member inputs and
+display relays follow output demand as described below. ROS input queues are size 1. Callbacks
 update fixed latest state and fixed source-time history under short locks;
 serialization, publication, URDF parsing and network I/O occur outside those
 locks. The rate table is an immutable publication snapshot; a robot's overrides apply
@@ -288,22 +289,44 @@ reading this member's local-position pose and MAVROS flight state remotely:
 
 FS150 accepts `pose` and `arPose` (`geometry_msgs/PoseStamped`), `state`
 (`mavros_msgs/State`) and `extendedState` (`mavros_msgs/ExtendedState`).
-A remote `arPose` is an explicit AR input even without a local
-`state.arPoseTopic`; it never falls back to local ROS. The remote producer owns
-its coordinate transformation, so the instance does not infer a second physical
-world offset. An explicitly authored `state.worldOffset` remains authoritative.
-Local physical AR uses the frozen slot's explicit `localization_pose_topic`, or
-`mocap_source_root` plus `mocap_rigid_body`; a missing identity is an error.
+The frozen physical slot's station projector (`zenoh_endpoint`,
+`localization_source`, `localization_pose_topic`) supplies the world-frame AR
+pose, including when its ROS topic is remapped. This binding supersedes saved
+AR source overrides. Other physical slots may select a frozen localization
+topic or explicit remote world measurement; only the identified, unremapped
+`mocap_source_root/mocap_rigid_body/pose` raw tracker receives the session
+offset. Per-member profile edits may disable AR. Changing a frozen physical
+route or its transform requires an updated instance input; removing and adding
+a member retains that contract. A member added individually to a physical or hybrid
+instance can enable AR once its slot is bound by the instance input. Hybrid slots
+retain their authored routes across individual edits. Pure simulation accepts source
+and coordinate edits.
 Scout/Mecanum accept
 `pose` (`geometry_msgs/PoseStamped`), `twist` (`geometry_msgs/TwistStamped`)
 and `cmdVel` (`geometry_msgs/Twist`). Existing source-time, world offset and
 history callbacks are shared with local input. Replacing or deleting a profile
-retracts its remote subscriptions. Remote member subscriptions are declared only while the member has a consumer
-of its Path/AR Path or a shared scene, transform, height or marker output;
-they are retracted when the last such consumer disconnects or the member is
-removed. A Path-only consumer requests pose; an AR Path-only consumer requests
-AR pose. A shared scene consumer requests all configured scene members. A
-missing remote sample does not cause a ROS fallback.
+retracts its remote subscriptions. A 3D scene, TF, height or marker subscriber
+requests the member's ordinary display inputs. FS150 AR pose has separate
+demand from the AR identity scene, AR height or that member's AR path.
+Ground robots use their canonical pose for AR identity. A path on its own
+requests only its member's corresponding pose. The last subscriber for an
+input releases it, including when 3D and AR close in different orders.
+
+FS150 AR ingress accepts advancing world-frame samples with a nonzero source
+stamp in the runtime clock. The `animation.poseTimeout` interval bounds both
+source age and steady-clock silence. Losing the final input lease retires its
+samples. AR identity, height and path publishers provide a current snapshot on
+connect and retract expired data.
+
+To verify this route offline with the installed ROS1 adapter SDK and the
+producer's Protobuf definitions, run:
+
+```sh
+python3 test/local_ar_projection_probe.py /path/to/xgc2_ros_visualizer_node /path/to/vrpn-zenoh/proto
+```
+
+The probe checks the canonical pose and AR path against the same source stamp,
+rotated marker-to-body calibration and world translation on an isolated ROS graph.
 
 For an already declared `displayRelays` source, the instance PUT settings can
 select its remote source through `displayRelaySources`, keyed by the exact ROS

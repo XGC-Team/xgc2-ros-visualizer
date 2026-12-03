@@ -1,6 +1,7 @@
 #include "zenoh_input.hpp"
 #include <zenoh.h>
 #include <json/json.h>
+#include <future>
 #include <map>
 #include <mutex>
 #include <regex>
@@ -26,19 +27,44 @@ struct Session {
   ~Session() { z_drop(z_move(value)); }
 };
 std::shared_ptr<Session> sessionFor(const std::string& endpoint) {
+  struct Entry {
+    std::weak_ptr<Session> session;
+    std::shared_future<std::shared_ptr<Session>> pending;
+  };
   static std::mutex mutex;
-  static std::map<std::string,std::weak_ptr<Session>> sessions;
-  std::lock_guard<std::mutex> lock(mutex);
-  auto existing=sessions[endpoint].lock();
-  if(existing) return existing;
-  auto created=std::make_shared<Session>(endpoint);
-  sessions[endpoint]=created;
-  // Expired entries are bounded by the number of endpoint changes, and are
-  // removed whenever a session is opened; no timer or discovery loop.
-  for(auto it=sessions.begin();it!=sessions.end();) {
-    if(it->second.expired()) it=sessions.erase(it); else ++it;
+  static std::map<std::string, Entry> sessions;
+  std::promise<std::shared_ptr<Session>> owner;
+  std::shared_future<std::shared_ptr<Session>> pending;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    for (auto it = sessions.begin(); it != sessions.end();) {
+      if (!it->second.pending.valid() && it->second.session.expired()) it = sessions.erase(it);
+      else ++it;
+    }
+    auto& entry = sessions[endpoint];
+    if (auto existing = entry.session.lock()) return existing;
+    pending = entry.pending;
+    if (!pending.valid()) entry.pending = owner.get_future().share();
   }
-  return created;
+  if (pending.valid()) return pending.get();
+  try {
+    auto created = std::make_shared<Session>(endpoint);
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      auto& entry = sessions.at(endpoint);
+      entry.session = created;
+      entry.pending = {};
+    }
+    owner.set_value(created);
+    return created;
+  } catch (...) {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      sessions.erase(endpoint);
+    }
+    owner.set_exception(std::current_exception());
+    throw;
+  }
 }
 struct CallbackState { std::size_t max_bytes; ZenohInput::Callback callback; };
 void onSample(z_loaned_sample_t* sample,void* context) noexcept {

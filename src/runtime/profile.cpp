@@ -156,6 +156,20 @@ Json::Value RobotProfile::json() const {
   return result;
 }
 
+Json::Value RobotProfile::arInput() const {
+  Json::Value result;
+  // Ground AR identity uses the ordinary pose. Pin the route actually rendered.
+  const bool ground=kind==RateKind::Scout || kind==RateKind::Mecanum;
+  result["topic"]=ground ? pose_topic : ar_pose_topic;
+  for (double value:world_offset) result["offset"].append(value);
+  const auto selected=remote_sources.find(ground ? "pose" : "arPose");
+  if (selected!=remote_sources.end()) {
+    result["endpoint"]=selected->second.endpoint;
+    result["key"]=selected->second.key;
+  }
+  return result;
+}
+
 bool RobotProfile::operator==(const RobotProfile& other) const {
   return id == other.id && json() == other.json();
 }
@@ -322,13 +336,16 @@ Change diffInstance(const InstanceSpec& current, const InstanceSpec& next) {
   for (const auto& entry : next.robots) {
     const auto found = current.robots.find(entry.first);
     if (found == current.robots.end()) change.added.push_back(entry.first);
-    else if (found->second != entry.second) change.rebuilt.push_back(entry.first);
+    else if (found->second != entry.second || current.permitsAr(found->second)!=next.permitsAr(entry.second) ||
+             current.frozen_ar_inputs[entry.first]!=next.frozen_ar_inputs[entry.first])
+      change.rebuilt.push_back(entry.first);
     else change.unchanged.push_back(entry.first);
   }
   change.scene = !sameOutputs(current.scene, next.scene);
   change.settings = current.history_max_rate_hz != next.history_max_rate_hz ||
       current.history_visible != next.history_visible ||
-      current.prediction_max_rate_hz != next.prediction_max_rate_hz;
+      current.prediction_max_rate_hz != next.prediction_max_rate_hz ||
+      current.frozen_ar_inputs != next.frozen_ar_inputs;
   std::set<std::string> wanted;
   for (const auto& relay : next.scene.relays) {
     wanted.insert(relay.source);
@@ -357,6 +374,12 @@ std::string remoteEndpoint(const InstanceSpec& spec) {
   return listen;
 }
 
+bool InstanceSpec::permitsAr(const RobotProfile& robot) const {
+  if (!frozen_ar_inputs.isObject()) return true;
+  const auto& binding=frozen_ar_inputs[robot.id];
+  return binding.isObject() && binding["input"]==robot.arInput();
+}
+
 void checkInstance(const InstanceSpec& spec) {
   remoteEndpoint(spec);
   if (spec.robots.size() > kMaxRobots) throw std::invalid_argument("an instance has at most 256 robots");
@@ -367,6 +390,8 @@ void checkInstance(const InstanceSpec& spec) {
     if (!sources.insert(entry.source).second) throw std::invalid_argument("display relay sources are unique");
   for (const auto& entry : spec.robots) {
     const RobotProfile& robot = entry.second;
+    if ((!robot.ar_pose_topic.empty() || robot.remote_sources.count("arPose")) && !spec.permitsAr(robot))
+      throw std::invalid_argument("AR requires a matching frozen source binding for this member");
     if (!robot.hasScene()) continue;
     if (!models.insert(robot.scene_model).second)
       throw std::invalid_argument("scene model " + robot.scene_model + " is used by more than one robot");

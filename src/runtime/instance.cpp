@@ -35,6 +35,8 @@ struct Outputs {
   ros::Publisher tf, tf_static, standard_tf, scene, scene_ar, height, height_ar, markers, scene_ready, description_ready;
   std::array<ros::Publisher, 4> boundary;
   std::vector<std::shared_ptr<DemandToken>> demand;
+  std::shared_ptr<std::atomic<bool>> refresh_ar_identity{std::make_shared<std::atomic<bool>>(false)};
+  std::shared_ptr<std::atomic<bool>> refresh_ar_height{std::make_shared<std::atomic<bool>>(false)};
 };
 using Members = std::map<std::string, std::shared_ptr<Member>>;
 
@@ -52,10 +54,16 @@ Need needOf(const ScenePolicy& policy, const Members& members) {
 }
 template<class Message>
 ros::Publisher advertiseDemand(ros::NodeHandle& node,const std::string& topic,int queue,bool latch,
-                               Outputs& outputs,const std::shared_ptr<SharedDemand>& demand) {
-  auto token=std::make_shared<DemandToken>(demand);outputs.demand.push_back(token);
+                               Outputs& outputs,const std::shared_ptr<SharedDemand>& demand, SharedOutput view) {
+  auto token=std::make_shared<DemandToken>([demand, view](int delta) { demand->adjust(view, delta); });
+  outputs.demand.push_back(token);
   ros::AdvertiseOptions options;options.init<Message>(topic,queue);options.latch=latch;
-  options.connect_cb=[token](const ros::SingleSubscriberPublisher& event){token->connect(event);};
+  auto refresh=view==SharedOutput::ArIdentity ? outputs.refresh_ar_identity :
+               view==SharedOutput::ArHeight ? outputs.refresh_ar_height : nullptr;
+  options.connect_cb=[token,refresh](const ros::SingleSubscriberPublisher& event){
+    token->connect(event);
+    if (refresh) refresh->store(true);
+  };
   options.disconnect_cb=[token](const ros::SingleSubscriberPublisher& event){token->disconnect(event);};
   return node.advertise(options);
 }
@@ -63,21 +71,21 @@ Outputs advertise(const Need& need,InputPool& pool,const std::shared_ptr<SharedD
   Outputs result;
   ros::NodeHandle node=pool.node("/xgc/visualizer-output-demand");
   if (need.tf) {
-    result.tf = advertiseDemand<tf2_msgs::TFMessage>(node,"/xgc/tf",10,false,result,demand);
+    result.tf = advertiseDemand<tf2_msgs::TFMessage>(node,"/xgc/tf",10,false,result,demand,SharedOutput::Scene3D);
   }
   if (need.statics) {
     result.tf_static = node.advertise<tf2_msgs::TFMessage>("/tf_static", 1, true);
     result.standard_tf = node.advertise<tf2_msgs::TFMessage>("/tf", 10, false);
   }
   if (need.scene) {
-    result.scene = advertiseDemand<foxglove_msgs::SceneUpdate>(node,"/xgc/scene",1,true,result,demand);
-    result.scene_ar = advertiseDemand<foxglove_msgs::SceneUpdate>(node,kIdentityArTopic,1,true,result,demand);
-    result.height = advertiseDemand<foxglove_msgs::SceneUpdate>(node,kUavHeightProjectionTopic,1,true,result,demand);
-    result.height_ar = advertiseDemand<foxglove_msgs::SceneUpdate>(node,kUavHeightProjectionArTopic,1,true,result,demand);
+    result.scene = advertiseDemand<foxglove_msgs::SceneUpdate>(node,"/xgc/scene",1,true,result,demand,SharedOutput::Scene3D);
+    result.scene_ar = advertiseDemand<foxglove_msgs::SceneUpdate>(node,kIdentityArTopic,1,false,result,demand,SharedOutput::ArIdentity);
+    result.height = advertiseDemand<foxglove_msgs::SceneUpdate>(node,kUavHeightProjectionTopic,1,true,result,demand,SharedOutput::Scene3D);
+    result.height_ar = advertiseDemand<foxglove_msgs::SceneUpdate>(node,kUavHeightProjectionArTopic,1,false,result,demand,SharedOutput::ArHeight);
     const char* topics[] = {kWorldBoundaryTopic, kWorldBoundaryArTopic, kWorldBoundaryWallsTopic, kWorldBoundaryWallsArTopic};
     for (std::size_t i = 0; i < 4; ++i) result.boundary[i] = node.advertise<foxglove_msgs::SceneUpdate>(topics[i], 1, true);
   }
-  if (need.markers) result.markers = advertiseDemand<visualization_msgs::MarkerArray>(node,"markers",1,false,result,demand);
+  if (need.markers) result.markers = advertiseDemand<visualization_msgs::MarkerArray>(node,"markers",1,false,result,demand,SharedOutput::Scene3D);
   if (need.scene_ready) result.scene_ready = node.advertise<std_msgs::Empty>("/xgc/robot_scene/ready", 1, true);
   if (need.description_ready) result.description_ready = node.advertise<std_msgs::Empty>("/xgc/robot_descriptions/ready", 1, true);
   return result;
@@ -140,8 +148,12 @@ class Instance::Impl {
     Members built;
     for (const auto& entry : target.robots) {
       const auto found = members.find(entry.first);
-      if (found != members.end() && found->second->profile() == entry.second) continue;
-      auto member = std::make_shared<Member>(entry.second);
+      const auto& frozen_ar_input=target.frozen_ar_inputs[entry.first];
+      const bool allow_ar=target.permitsAr(entry.second);
+      if (found != members.end() && found->second->profile() == entry.second &&
+          found->second->arAllowed()==allow_ar &&
+          found->second->frozenArInput()==frozen_ar_input) continue;
+      auto member = std::make_shared<Member>(entry.second,frozen_ar_input,allow_ar);
       if (found != members.end()) member->setOverrides(found->second->overrides());
       built[entry.first] = std::move(member);
     }
@@ -358,7 +370,8 @@ void Instance::tick(const Rates& table, const ros::Time& now) {
   const Outputs& o = p.outputs;
   TickContext context{table, p.scene.publish_transforms && valid(o.tf), p.scene.publish_scene && valid(o.scene),
                       p.scene.publish_markers && valid(o.markers), now, p.counts,
-                      p.history_max_rate_hz, p.history_visible};
+                      p.history_max_rate_hz, p.history_visible,
+                      o.refresh_ar_identity->exchange(false),o.refresh_ar_height->exchange(false)};
   TickBatch& b = p.batch;
   b.clear();
   for (auto& entry : p.members) entry.second->tick(context, b);
@@ -382,8 +395,8 @@ void Instance::tick(const Rates& table, const ros::Time& now) {
       }
       o.scene.publish(b.scene);
     }
-    if (b.scene_ar_changed) {
-      foxglove_msgs::SceneUpdate layer;
+    if (b.scene_ar_changed || context.refresh_ar_identity) {
+      foxglove_msgs::SceneUpdate layer = b.scene_ar;
       for (const auto& entry : p.members) if (const auto* entity = entry.second->shown().ar_label) layer.entities.push_back(*entity);
       o.scene_ar.publish(layer);
     }
@@ -393,7 +406,7 @@ void Instance::tick(const Rates& table, const ros::Time& now) {
       o.height.publish(layer);
       counted(RateKind::Fs150, Channel::HeightProjection);
     }
-    if (b.height_ar_changed) {
+    if (b.height_ar_changed || context.refresh_ar_height) {
       foxglove_msgs::SceneUpdate layer = b.height_ar;
       for (const auto& entry : p.members) if (const auto* entity = entry.second->shown().height_ar) layer.entities.push_back(*entity);
       o.height_ar.publish(layer);

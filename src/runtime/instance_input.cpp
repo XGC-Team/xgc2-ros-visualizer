@@ -52,9 +52,10 @@ void overlay(Json::Value& target,const Json::Value& source) {
 }
 // The display roster is deliberately projected; source-specific parameters
 // remain in the frozen Session row, selected by the stable slot identity.
-const Json::Value* frozenRobot(const Json::Value& robot,const Json::Value& context) {
+const Json::Value* frozenRobot(const Json::Value& robot,const Json::Value& context,bool required=true) {
   if(!robot["slotId"].isString()||robot["slotId"].asString().empty())
     throw std::invalid_argument("AR requires a frozen Robot slotId");
+  if(!required && !context["robots"].isArray())return nullptr;
   if(!context["robots"].isArray())
     throw std::invalid_argument("AR requires the frozen Session Robots");
   const Json::Value* found=nullptr;
@@ -64,7 +65,7 @@ const Json::Value* frozenRobot(const Json::Value& robot,const Json::Value& conte
       throw std::invalid_argument("display Robot does not uniquely match frozen slot");
     found=&candidate;
   }
-  if(!found)throw std::invalid_argument("AR requires a frozen Robot slot");
+  if(!found&&required)throw std::invalid_argument("AR requires a frozen Robot slot");
   return found;
 }
 std::string frozenProfileParameter(const Json::Value* robot,const char* name) {
@@ -74,6 +75,16 @@ std::string frozenProfileParameter(const Json::Value* robot,const char* name) {
 std::string frozenProfileID(const Json::Value* robot) {
   if(!robot||!(*robot)["profile"].isObject())return "";
   return optionalText((*robot)["profile"]["id"],"profile.id");
+}
+void rawArOffset(Json::Value& state,const Json::Value& context) {
+  Json::Value values(Json::arrayValue);
+  for(const char* axis:{"x","y","z"}) {
+    const auto& value=context["localizationOffset"][axis];
+    if(!value.isNumeric() || value.isBool() || !std::isfinite(value.asDouble()))
+      throw std::invalid_argument("AR localization offset must be finite");
+    values.append(value);
+  }
+  state["worldOffset"]=values;
 }
 void arSource(Json::Value& profile, const Json::Value& robot, const Json::Value& context) {
   const auto mode = text(context["runMode"], "context.runMode");
@@ -93,10 +104,46 @@ void arSource(Json::Value& profile, const Json::Value& robot, const Json::Value&
     throw std::invalid_argument("path must be an object");
   if (profile["state"].isNull()) profile["state"] = Json::Value(Json::objectValue);
   auto& state = profile["state"];
-  // An explicitly selected remote AR stream is already the declared display
-  // source for either simulator. It is not a local VRPN subscription, it
-  // needs no invented tracker, and it owns its coordinate transformation.
   const bool remote = state["sources"].isObject() && state["sources"].isMember("arPose");
+  if (source == "physical") {
+    const bool explicit_topic=state.isMember("arPoseTopic");
+    const auto topic=explicit_topic ? text(state["arPoseTopic"],"state.arPoseTopic") : "";
+    if (!remote && explicit_topic && topic.empty()) return;
+    const auto projected=frozenProfileParameter(frozen,"localization_pose_topic");
+    const bool has_endpoint=!frozenProfileParameter(frozen,"zenoh_endpoint").empty();
+    const bool has_source=!frozenProfileParameter(frozen,"localization_source").empty();
+    const bool adapter_projects=has_endpoint && has_source;
+    const auto root=frozenProfileParameter(frozen,"mocap_source_root");
+    const auto body=frozenProfileParameter(frozen,"mocap_rigid_body");
+    const bool has_tracker=!root.empty() && root.front()=='/' && root.back()!='/' &&
+                           !body.empty() && body.find('/')==std::string::npos;
+    const std::string raw=has_tracker ? root+"/"+body+"/pose" : "";
+    profile["path"]["arTopic"]="ar_path";
+    state.removeMember("worldOffset");  // Projected ingress already carries world coordinates.
+    if (adapter_projects) {
+      if (projected.empty()) throw std::invalid_argument("station projector requires a frozen localization_pose_topic");
+      // The slot-bound projector has already applied its calibration, including on a remapped topic.
+      if (state["sources"].isObject()) state["sources"].removeMember("arPose");
+      state["arPoseTopic"]=projected;
+      return;
+    } else if (remote) {
+      state.removeMember("arPoseTopic");
+      return;
+    }
+    const auto selected=explicit_topic ? topic : (projected.empty() ? raw : projected);
+    if (selected.empty() || (selected!=raw && selected!=projected))
+      throw std::invalid_argument("physical AR requires the frozen localization topic or its bound raw tracker");
+    state["arPoseTopic"]=selected;
+    if (selected==raw) {
+      rawArOffset(state,context);
+      // Generic profiles may also carry a Zenoh endpoint. Only an offset on a
+      // route named as both tracker and localization output needs disambiguation.
+      if (selected==projected && has_endpoint!=has_source)
+        for (const auto& value:state["worldOffset"])
+          if (value.asDouble()!=0.) throw std::invalid_argument("ambiguous raw AR offset on an incomplete projector binding");
+    }
+    return;
+  }
   if (remote) {
     state.removeMember("arPoseTopic");
     profile["path"]["arTopic"] = "ar_path";
@@ -119,7 +166,7 @@ void arSource(Json::Value& profile, const Json::Value& robot, const Json::Value&
     state["arPoseTopic"] = authored;
     if (simulator == "none") state["poseTopic"] = authored;
     return;
-  } else if (source == "physical" || rotor) {
+  } else if (rotor) {
     const auto frozen_topic = frozenProfileParameter(frozen, "localization_pose_topic");
     const auto frozen_root = frozenProfileParameter(frozen, "mocap_source_root");
     const auto frozen_body = frozenProfileParameter(frozen, "mocap_rigid_body");
@@ -140,31 +187,7 @@ void arSource(Json::Value& profile, const Json::Value& robot, const Json::Value&
     state["arPoseTopic"] = "/vrpn_client_node" +
         (mode == "hybrid" ? "_" + source : "") + "/" + tracker + "/pose";
   }
-  // A selected physical Adapter Zenoh output is already the world-projected
-  // canonical slot pose. An explicitly selected different local topic still
-  // uses the original physical-source transform below.
-  const auto projected_topic = frozenProfileParameter(frozen, "localization_pose_topic");
-  const bool projected_zenoh_pose = source == "physical" &&
-      !frozenProfileParameter(frozen, "zenoh_endpoint").empty() &&
-      !frozenProfileParameter(frozen, "localization_source").empty() &&
-      !projected_topic.empty() && state["arPoseTopic"].asString() == projected_topic;
-  if (projected_zenoh_pose) {
-    state["worldOffset"] = Json::Value(Json::arrayValue);
-    for (int i = 0; i < 3; ++i) state["worldOffset"].append(0.0);
-  }
-  // Apply the authored transform once for a local raw physical AR source.
-  // Remote, simulation and already-projected sources never infer one.
-  if ((source == "physical" || rotor) && !projected_zenoh_pose) {
-    const auto& offset = context["localizationOffset"];
-    Json::Value values(Json::arrayValue);
-    for (int i = 0; i < 3; ++i) {
-      const auto& v = offset[i == 0 ? "x" : i == 1 ? "y" : "z"];
-      if (!v.isNumeric() || v.isBool() || !std::isfinite(v.asDouble()))
-        throw std::invalid_argument("AR localization offset must be finite");
-      values.append(v);
-    }
-    state["worldOffset"] = values;
-  }
+  if (rotor) rawArOffset(state,context);
 }
 long slotNumber(const std::string& name) {
   std::size_t first=name.size();while(first>0&&std::isdigit(static_cast<unsigned char>(name[first-1])))--first;
@@ -179,10 +202,10 @@ std::string heightColor(const Json::Value& settings,const Json::Value& robot,con
     const auto& colors=settings[key];if(!colors.isArray()||colors.empty()||colors.size()>32)throw std::invalid_argument(std::string(key)+" requires 1..32 colors");
     static const std::regex color("^#[0-9a-fA-F]{6}$");
     for(const auto& entry:colors) {auto value=text(entry,key);if(!std::regex_match(value,color))throw std::invalid_argument("invalid history palette color");std::transform(value.begin(),value.end(),value.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});palette.push_back(value);}
-  } else if(kind=="px4_multirotor") palette={"#f2003c","#ff7043","#ab47bc","#ec407a","#7e57c2","#ef5350","#ffa726","#d4e157"};
+  } else if(kind=="px4_multirotor") palette={"#0072b2","#1f7fb8","#2d8875","#009e73","#56b4e9","#3f7a2d","#42647f","#00659e"};
   else if(kind=="scout_mini")palette={"#cbab01","#8bc34a","#ffca28","#66bb6a","#c0ca33","#26a69a","#d4a373","#a1887f"};
   else if(kind=="mecanum_ugv")palette={"#288f8c","#29b6f6","#5c6bc0","#26c6da","#42a5f5","#7e57c2","#80cbc4","#90caf9"};
-  if(palette.empty())return kind=="scout_mini"?"#cbab01":kind=="mecanum_ugv"?"#288f8c":"#f2003c";
+  if(palette.empty())return kind=="scout_mini"?"#cbab01":kind=="mecanum_ugv"?"#288f8c":"#0072b2";
   std::vector<std::string> peers;
   for(const auto& candidate:ordered)if(candidate["kind"]==robot["kind"])peers.push_back(candidate["namespace"].asString().substr(1));
   std::sort(peers.begin(),peers.end(),[](const std::string& a,const std::string& b){auto x=slotNumber(a),y=slotNumber(b);return x==y?a<b:x<y;});
@@ -220,6 +243,7 @@ InstanceSpec projectInstanceInput(const Json::Value& value) {
   if(mode!="simulation"&&mode!="physical"&&mode!="hybrid")throw std::invalid_argument("invalid frozen runMode");
 
   InstanceSpec spec;
+  if (mode!="simulation") spec.frozen_ar_inputs=Json::Value(Json::objectValue);
   const auto publication=panelPublication(panel);
   spec.scene.publish_markers=publication.markers;spec.scene.publish_transforms=publication.transforms;spec.scene.publish_scene=publication.scene;
   if(!context["worldBoundary"].isNull()&&!context["worldBoundary"].isObject())throw std::invalid_argument("worldBoundary must be object or null");
@@ -311,7 +335,19 @@ InstanceSpec projectInstanceInput(const Json::Value& value) {
       arSource(profile,robot,context);
       if(height_projection)profile["model"]["heightProjectionColor"]=heightColor(panel,robot,ordered);
     }
-    spec.robots.emplace(name,parseRobotProfile(name,profile));
+    auto resolved=parseRobotProfile(name,profile);
+    const auto* frozen=(scene_class=="fs150" || ground) && mode!="simulation"
+        ? frozenRobot(robot,context,!ground) : nullptr;
+    if (frozen) {
+      auto& binding=spec.frozen_ar_inputs[name];
+      binding["input"]=resolved.arInput();
+      binding["slot"]=robot["slotId"];
+      binding["profile"]=frozenProfileID(frozen);
+      for (const char* parameter:{"localization_pose_topic","localization_source","zenoh_endpoint",
+                                  "mocap_source_root","mocap_rigid_body"})
+        binding["producer"][parameter]=frozenProfileParameter(frozen,parameter);
+    }
+    spec.robots.emplace(name,std::move(resolved));
   }
   if(applied_overrides.size()!=profile_overrides.size())
     throw std::invalid_argument("settings.robotProfiles keys must name robots with descriptions by namespace without slash");

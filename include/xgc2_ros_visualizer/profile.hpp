@@ -79,6 +79,7 @@ struct RobotProfile {
   SceneLabelStyle labelStyle() const;
   // The resolved document: every applicable field is present.
   Json::Value json() const;
+  Json::Value arInput() const;
   bool operator==(const RobotProfile& other) const;
   bool operator!=(const RobotProfile& other) const { return !(*this == other); }
 };
@@ -103,6 +104,10 @@ struct ScenePolicy {
 struct InstanceSpec {
   ScenePolicy scene;
   std::map<std::string, RobotProfile> robots;  // by robot id
+  // Physical/hybrid routes are retained across member removal. A missing slot cannot
+  // enable AR. Pure simulation has no frozen-input restrictions.
+  Json::Value frozen_ar_inputs;
+  bool permitsAr(const RobotProfile& robot) const;
   // Panel ceilings. They are not a robot profile and they do not rebuild one.
   double history_max_rate_hz{2};
   bool history_visible{true};

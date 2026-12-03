@@ -37,3 +37,13 @@ TEST(DisplayWire, RejectsOverflowingArrayCountsBeforeAllocation) {
   EXPECT_FALSE(validDisplayWire("visualization_msgs/MarkerArray",b.data(),b.size()));
   b.resize(kMaxDisplayWireBytes+1); EXPECT_FALSE(validDisplayWire("nav_msgs/Path",b.data(),b.size()));
 }
+TEST(DisplayWire, AcceptsDenseMultiMegabyteMarkerArrayUnder16MiBCap) {
+  static_assert(kMaxDisplayWireBytes == 16777216U, "expected 16 MiB wire cap");
+  visualization_msgs::Marker m; m.ns="active_observed"; m.id=0;
+  m.points.resize(105000);  // ~2.52 MB (> 1 MiB old cap, < 16 MiB new cap)
+  visualization_msgs::MarkerArray ma; ma.markers={m};
+  auto b=wire(ma);
+  ASSERT_GT(b.size(), 2000000U);
+  ASSERT_LT(b.size(), kMaxDisplayWireBytes);
+  EXPECT_TRUE(validDisplayWire("visualization_msgs/MarkerArray",b.data(),b.size()));
+}

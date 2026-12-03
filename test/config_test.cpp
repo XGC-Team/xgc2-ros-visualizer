@@ -236,6 +236,26 @@ TEST(MarkerCoalesce, PayloadBytesUseMaxMessageBytesAndSpareOtherNamespaces) {
   EXPECT_EQ(sent[0].ns,"words");
   EXPECT_EQ(pending.publishedCount(),1U);
 }
+TEST(MarkerCoalesce, MultiMegabyteDensePolyhedraPassLosslesslyUnder16MiBCap) {
+  static_assert(MarkerCoalescer::kMaxMessageBytes == 16777216U, "expected 16 MiB display cap");
+  MarkerCoalescer pending;
+  visualization_msgs::Marker zo=marker("active_observed",0,visualization_msgs::Marker::ADD);
+  zo.points.resize(75000);  // 1.80 MB (> 1 MiB old cap)
+  visualization_msgs::Marker zu=marker("active_unexplored",0,visualization_msgs::Marker::ADD);
+  zu.points.resize(30000);  // 0.72 MB (total ~2.52 MB < 16 MiB)
+  pending.ingest(zo);
+  pending.ingest(zu);
+  EXPECT_FALSE(pending.overflowed());
+  EXPECT_EQ(pending.payloadBytes(),(75000U+30000U)*24U);
+  const auto sent=pending.take();
+  ASSERT_EQ(sent.size(),2U);
+  EXPECT_EQ(sent[0].ns,"active_observed");
+  EXPECT_EQ(sent[0].action,visualization_msgs::Marker::ADD);
+  EXPECT_EQ(sent[0].points.size(),75000U);
+  EXPECT_EQ(sent[1].ns,"active_unexplored");
+  EXPECT_EQ(sent[1].action,visualization_msgs::Marker::ADD);
+  EXPECT_EQ(sent[1].points.size(),30000U);
+}
 TEST(MarkerCoalesce, UnknownActionIsTheExplicitGlobalWipe) {
   MarkerCoalescer pending;
   pending.ingest(marker("keep",1,visualization_msgs::Marker::ADD));

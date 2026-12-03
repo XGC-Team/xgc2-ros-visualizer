@@ -1,8 +1,10 @@
 #include "transport/zenoh_input.hpp"
+#include "transport/source_gate.hpp"
 #include <gtest/gtest.h>
 #include <zenoh.h>
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <thread>
 using namespace xgc2_ros_visualizer;
 
@@ -75,4 +77,53 @@ TEST(ZenohInput, OnlyExplicitUdpEndpointsAndExactKeys) {
   EXPECT_THROW(validateZenohSource("tcp/192.0.2.1:7447","xgc/run/robot1/pose"),std::invalid_argument);
   EXPECT_THROW(validateZenohSource("udp/192.0.2.1:0","xgc/run/robot1/pose"),std::invalid_argument);
   EXPECT_THROW(validateZenohSource("udp/192.0.2.1:7447","xgc/**"),std::invalid_argument);
+}
+
+TEST(ZenohInput, OneContinuousLeaseRecoversWhenRouterStartsLate) {
+  const std::string endpoint = "udp/127.0.0.1:17570";
+  std::atomic<unsigned> attempts{0};
+  std::promise<void> failed;
+  SourceGate gate([&]() -> std::shared_ptr<void> {
+    const auto attempt = ++attempts;
+    try {
+      return std::shared_ptr<ZenohInput>(ZenohInput::open(endpoint, "test/late/pose", 4,
+          [](const std::uint8_t*, std::size_t) {}));
+    } catch (...) {
+      if (attempt == 1) failed.set_value();
+      throw;
+    }
+  }, endpoint);
+  gate.acquire();
+  ASSERT_EQ(std::future_status::ready, failed.get_future().wait_for(std::chrono::seconds(10)));
+  ASSERT_FALSE(gate.current());
+  const auto config = "{mode:'router',listen:{endpoints:['" + endpoint +
+      "']},scouting:{multicast:{enabled:false},gossip:{enabled:false}}}";
+  z_owned_config_t rc;
+  ASSERT_EQ(0, zc_config_from_str(&rc, config.c_str()));
+  z_owned_session_t router;
+  ASSERT_EQ(0, z_open(&router, z_move(rc), nullptr));
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+  while (!gate.current() && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_TRUE(gate.current());
+  EXPECT_GE(attempts.load(), 2u);
+  gate.release();
+  EXPECT_FALSE(gate.current());
+  gate.stop();
+  z_drop(z_move(router));
+}
+
+TEST(SourceGate, ReleasingAFailedLeaseCancelsItsRetry) {
+  std::atomic<unsigned> attempts{0};
+  std::promise<void> entered;
+  SourceGate gate([&]() -> std::shared_ptr<void> {
+    if (++attempts == 1) entered.set_value();
+    return {};
+  });
+  gate.acquire();
+  ASSERT_EQ(std::future_status::ready, entered.get_future().wait_for(std::chrono::seconds(2)));
+  gate.release();
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  EXPECT_EQ(attempts.load(), 1u);
+  EXPECT_FALSE(gate.current());
 }

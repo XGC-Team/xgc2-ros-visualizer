@@ -45,7 +45,8 @@ def frozen_robot(row, ar=False):
     name = row['slotId']
     return dict(slotId=name, namespace=row['namespace'], source='physical' if ar else 'simulation',
                 profile=dict(id='px4-multirotor.physical.vrpn' if ar else 'px4-multirotor.xsim.ros',
-                    parameters=dict(localization_pose_topic=(
+                    parameters=dict(mocap_source_root='/vrpn_client_node_physical', mocap_rigid_body=name,
+                                    localization_pose_topic=(
                         '/vrpn_client_node_physical/' + name + '/pose' if ar else '/raw/' + name))))
 
 
@@ -154,7 +155,7 @@ def run(probe):
                 msg.pose.position.x = sim_time / 10 + index; msg.pose.position.z = 1
                 msg.pose.orientation.w = 1; publisher.publish(msg)
             if ar_publisher:
-                msg = PoseStamped(); msg.header.stamp = stamp(); msg.header.frame_id = 'frozen'
+                msg = PoseStamped(); msg.header.stamp = stamp(); msg.header.frame_id = 'world'
                 msg.pose.position.x = 1; msg.pose.position.y = 2; msg.pose.position.z = .5
                 msg.pose.orientation.w = 2; ar_publisher.publish(msg)
             if joint_publisher:

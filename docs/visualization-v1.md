@@ -173,7 +173,7 @@ starve the others. A positive Marker lifetime starts when the relay ingests
 the ADD and resets on every later ADD of that id, including one that repeats
 the same `header.stamp`. `header.stamp` is forwarded unchanged. A delayed send
 advertises only the time still left. Pending marker payload is capped at the
-1 MiB `maxMessageBytes` display budget. Overflow of one namespace deletes that
+16 MiB `maxMessageBytes` display budget. Overflow of one namespace deletes that
 namespace only.
 
 The receipt is the instance status plus `created`, `unchanged` and `changes`:
@@ -220,9 +220,9 @@ value whether it is written out or abbreviated. Required are `model.kind` and
 | `model.heightProjectionColor` | FS150 only. Lowercase `#rrggbb` of the height projection; empty disables it | empty |
 | `model.description` | Installed URDF `{package, file, statePublisher, jointStateTopic}`. `statePublisher` makes the service publish its joint TF; a scene robot cannot also be a state publisher | `jointStateTopic` `joint_states` |
 | `state.poseTopic` | The one pose that drives the scene robot | `/<ns>/mavros/local_position/pose` (FS150), `/<ns>/pose` (ground) |
-| `state.arPoseTopic` | FS150 only. Local pose of the camera-pane identity and AR path; remote `state.sources.arPose` may be selected without a local topic | empty |
-| `state.worldOffset` | FS150 only. Authored `[x,y,z]` added once to the AR pose; a remote AR producer is not given a second inferred offset | `[0,0,0]` |
-| `state.sources` | Per-input exact Zenoh `{listen,key}` selections; unlisted inputs remain local ROS. An explicit `arPose` source wins over a local topic and never falls back to ROS. See README for types and endpoint sharing. | empty |
+| `state.arPoseTopic` | FS150 local ROS pose, subscribed on demand for AR identity, AR height and this robot's AR path | empty |
+| `state.worldOffset` | FS150 only. Authored `[x,y,z]` for the selected AR coordinate source; physical projections consume world coordinates and only a bound raw tracker receives the session offset | `[0,0,0]` |
+| `state.sources` | Per-input exact Zenoh `{connect,key}` selections carrying ROS1 message bytes. Unlisted inputs use local ROS. A frozen physical station projector supersedes saved AR overrides. See README for demand and endpoint sharing. | empty |
 | `frames.world` | The fixed frame (`world`) | `world` |
 | `frames.labelOffset` | Height of the label anchor above the robot, -10..10 m | 0.55 (`scout` 0.65, `mecanum` 0.32) |
 | `path.topic`, `path.arTopic` | Path topics below the robot namespace; `arTopic` exists with a local or explicit remote AR pose source | `path`, `ar_path` |
@@ -314,8 +314,13 @@ state back. Cancelling a call never rolls anything back.
   unchanged inode); a live endpoint or a non-socket path is never taken.
 * **Threads**: one XRPC host (SDK default limits: 32 connections and calls,
   16 KiB headers, 1 MiB bodies), one domain worker with a bounded handoff, the
-  fixed input pool, one publication scheduler and one master watcher. Robots
-  create no threads and no helper processes.
+  fixed input pool, one publication scheduler and one master watcher. Two shared
+  source workers start on first demand. Each gate coalesces demand to one
+  pending change, and only one worker at a time opens sources for a given
+  Zenoh endpoint. With two distinct endpoints in blocking SDK calls, queued
+  endpoints wait for a worker to return. Disconnect revokes the lease immediately.
+  A member or relay joining at shutdown waits for its in-flight operation outside
+  both demand locks.
 * **Diagnostics**: warnings of the transport (rejected, expired or failed calls)
   go to stderr as bounded redacted records; the supervisor owns the log.
 
