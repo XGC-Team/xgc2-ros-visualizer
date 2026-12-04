@@ -4,6 +4,7 @@
 #include "../transport/demand.hpp"
 #include "../transport/source_gate.hpp"
 #include "../transport/ros_wire.hpp"
+#include "../transport/vrpn_pose_input.hpp"
 #include <boost/make_shared.hpp>
 #include <xgc2_ros_visualizer/source_history.hpp>
 #include <algorithm>
@@ -202,8 +203,7 @@ class Member::Impl {
     if (remote==profile.remote_sources.end()) {
       subscribers.push_back(node.subscribe<Message>(topic,1,callback,ros::VoidConstPtr(),ros::TransportHints().tcpNoDelay()));
     } else {
-      auto gate=std::make_shared<SourceGate>([endpoint=remote->second.endpoint,key=remote->second.key,
-          callback]() -> std::shared_ptr<void> {
+      auto gate=std::make_shared<SourceGate>([endpoint=remote->second.endpoint,key=remote->second.key,callback]() -> std::shared_ptr<void> {
         return std::shared_ptr<ZenohInput>(ZenohInput::open(endpoint,key,kMaxMemberWireBytes,
             [callback](const std::uint8_t* bytes,std::size_t size) {
               auto message=boost::make_shared<Message>();
@@ -220,10 +220,11 @@ class Member::Impl {
     const auto remote=profile.remote_sources.find("arPose");
     const std::string endpoint=remote==profile.remote_sources.end() ? "" : remote->second.endpoint;
     const std::string key=remote==profile.remote_sources.end() ? "" : remote->second.key;
+    const bool vrpn_pose=remote!=profile.remote_sources.end() && remote->second.vrpn_pose;
     if (endpoint.empty() && offset!=std::array<double,3>{} &&
         node.resolveName(profile.ar_pose_topic)!=node.resolveName(profile.ar_pose_topic,false))
       throw std::invalid_argument("AR raw tracker with world offset must bind its actual, unremapped topic");
-    auto open=[node,topic=profile.ar_pose_topic,endpoint,key,data,offset,timeout](const SourceGate::Lease& lease) mutable -> std::shared_ptr<void> {
+    auto open=[node,topic=profile.ar_pose_topic,endpoint,key,data,offset,timeout,vrpn_pose](const SourceGate::Lease& lease) mutable -> std::shared_ptr<void> {
       {
         std::lock_guard<std::mutex> lock(data->mutex);
         if (!lease->load()) return {};
@@ -233,10 +234,11 @@ class Member::Impl {
       }
       if (!endpoint.empty()) {
         return std::shared_ptr<ZenohInput>(ZenohInput::open(endpoint,key,kMaxMemberWireBytes,
-            [data,lease,offset,timeout](const std::uint8_t* bytes,std::size_t size) {
+            [data,lease,offset,timeout,vrpn_pose](const std::uint8_t* bytes,std::size_t size) {
               geometry_msgs::PoseStamped msg;
-              if (decodeMemberWire(bytes,size,&msg)) data->observeAr(msg,lease,offset,timeout);
-            }));
+              const bool decoded=vrpn_pose ? decodeVrpnPose(bytes,size,&msg) : decodeMemberWire(bytes,size,&msg);
+              if (decoded) data->observeAr(msg,lease,offset,timeout);
+            }, vrpn_pose));
       }
       boost::function<void(const geometry_msgs::PoseStampedConstPtr&)> callback=
           [data,lease,offset,timeout](const geometry_msgs::PoseStampedConstPtr& msg) {

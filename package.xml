@@ -14,6 +14,8 @@
   <exec_depend>mecanum_description</exec_depend>
   <build_depend>libxgc2-xrpc-dev</build_depend><exec_depend version_gte="0.2.0">libxgc2-xrpc2</exec_depend>
   <build_depend version_eq="1.10.2-1~focal">xgc2-zenoh</build_depend>
+  <build_depend>xgc2-protobuf-dev</build_depend><build_depend>xgc2-vrpn-zenoh-dev</build_depend>
+  <build_depend>protobuf-compiler</build_depend><build_depend>libprotobuf-dev</build_depend>
   <build_depend>libjsoncpp-dev</build_depend><exec_depend>libjsoncpp1</exec_depend>
   <build_export_depend>libjsoncpp-dev</build_export_depend>
   <test_depend>rostest</test_depend><test_depend>rosunit</test_depend>

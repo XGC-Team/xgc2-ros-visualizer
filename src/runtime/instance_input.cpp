@@ -1,5 +1,6 @@
 #include <xgc2_ros_visualizer/instance_input.hpp>
 #include "../transport/zenoh_input.hpp"
+#include "../transport/vrpn_pose_input.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <climits>
@@ -109,6 +110,23 @@ void arSource(Json::Value& profile, const Json::Value& robot, const Json::Value&
     const bool explicit_topic=state.isMember("arPoseTopic");
     const auto topic=explicit_topic ? text(state["arPoseTopic"],"state.arPoseTopic") : "";
     if (!remote && explicit_topic && topic.empty()) return;
+    // The station already owns this raw tracker stream for a physical slot.
+    if (!explicit_topic) {
+      const auto router = optionalText(context["zenoh"]["endpoint"], "zenoh.endpoint");
+      const auto localization = frozenProfileParameter(frozen, "localization_source");
+      const auto tracker = frozenProfileParameter(frozen, "mocap_rigid_body");
+      const auto sensor = frozenProfileParameter(frozen, "mocap_sensor");
+      if (!router.empty() && !localization.empty() && !tracker.empty() && !sensor.empty()) {
+        Json::Value raw(Json::objectValue);
+        raw["connect"] = router;
+        raw["key"] = vrpnPoseKey(localization, tracker, sensor);
+        raw["encoding"] = "vrpn-pose";
+        state["sources"]["arPose"] = std::move(raw);
+        profile["path"]["arTopic"] = "ar_path";
+        rawArOffset(state, context);
+        return;
+      }
+    }
     const auto projected=frozenProfileParameter(frozen,"localization_pose_topic");
     const bool has_endpoint=!frozenProfileParameter(frozen,"zenoh_endpoint").empty();
     const bool has_source=!frozenProfileParameter(frozen,"localization_source").empty();
@@ -344,7 +362,7 @@ InstanceSpec projectInstanceInput(const Json::Value& value) {
       binding["slot"]=robot["slotId"];
       binding["profile"]=frozenProfileID(frozen);
       for (const char* parameter:{"localization_pose_topic","localization_source","zenoh_endpoint",
-                                  "mocap_source_root","mocap_rigid_body"})
+                                  "mocap_source_root","mocap_rigid_body","mocap_sensor"})
         binding["producer"][parameter]=frozenProfileParameter(frozen,parameter);
     }
     spec.robots.emplace(name,std::move(resolved));

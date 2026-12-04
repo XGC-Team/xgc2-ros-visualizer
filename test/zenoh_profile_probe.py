@@ -24,6 +24,7 @@ def main(binary, peer_binary):
     try:
         probe.start_master()
         import rospy
+        from foxglove_msgs.msg import SceneUpdate
         from geometry_msgs.msg import PoseStamped, TwistStamped, Twist
         from foxglove_msgs.msg import SceneUpdate
         from mavros_msgs.msg import State, ExtendedState
@@ -38,6 +39,8 @@ def main(binary, peer_binary):
                                   stdout=subprocess.PIPE, stderr=probe.logfile, text=True, bufsize=1)
         require(router.stdout.readline().strip() == 'READY', 'isolated SDK router failed to start')
         keys = ['run/uav1/pose', 'run/uav1/ar', 'run/uav1/state', 'run/uav1/extended', 'run/uav1/prediction', 'run/ugv1/pose', 'run/ugv1/twist', 'run/ugv1/cmd_vel']
+        physical_pose_index = len(keys)
+        keys.append('xgc2/localization/vrpn/v1/706879736963616c/7561763134/0/pose')
         probe.start_server(world_clock='wall')
         item = robot('uav1')
         sources = {name: dict(connect=endpoint, key=keys[index]) for index, name in enumerate(('pose', 'arPose', 'state', 'extendedState'))}
@@ -79,7 +82,7 @@ def main(binary, peer_binary):
         def put(index, payload):
             require(command('put %d %s' % (index, payload)) == 'PUT 0', 'Zenoh put failed')
         time.sleep(.3)
-        for index in range(8):
+        for index in range(len(keys)):
             require(not matched(index), 'remote input subscribed without a display consumer')
         # A shared TF consumer indicates 3D demand. AR has explicit scene,
         # height and per-robot path outputs; none of its inputs should start here.
@@ -201,6 +204,47 @@ def main(binary, peer_binary):
             wait(lambda index=index: not matched(index), 'ground input survives last display consumer', 8)
         wait(lambda: command2('status 0') == 'STATUS 0 0', 'second input survives last display consumer', 8)
         probe.rpc('DELETE', '/v1/instances/zenoh')
+
+        # A physical Session starts AR directly from the station's generated
+        # VRPN Pose wire. The rigid body and the displayed slot differ.
+        physical = instance([robot('uav6')])
+        physical['context'].update(runMode='physical', zenoh={'endpoint': endpoint})
+        physical['context']['robots'][0]['profile']['parameters'].update(
+            localization_source='physical', mocap_rigid_body='uav14', mocap_sensor='0')
+        physical['settings']['robotProfiles'] = {'uav6': {'state': {'sources': {
+            'arPose': {'connect': endpoint, 'key': 'obsolete/uav6/measurement'},
+        }}}}
+        # protoc Pose with (7, 0.25, 0.5), identity orientation, unspecified clock.
+        raw_pose = '0a09090700000000000000121b090000000000001c4011000000000000d03f19000000000000e03f1a0921000000000000f03f'
+        for run in ('physical-first', 'physical-reopened'):
+            route = '/v1/instances/' + run
+            probe.rpc('PUT', route, physical)
+            require(not matched(physical_pose_index), 'physical AR subscribed without demand')
+            physical_paths, labels = [], []
+            physical_sub = rospy.Subscriber('/uav6/ar_path', Path, physical_paths.append, queue_size=1)
+            label_sub = rospy.Subscriber('/xgc/scene_ar', SceneUpdate, labels.append, queue_size=1)
+            wait(lambda: matched(physical_pose_index), 'physical AR did not subscribe to the frozen body', 8)
+            for _ in range(25):
+                put(physical_pose_index, raw_pose)
+                time.sleep(.04)
+                if any(path.poses for path in physical_paths) and any(
+                    text.text == 'UAV 6' for scene in labels for entity in scene.entities for text in entity.texts
+                ):
+                    break
+            points = [point for path in physical_paths for point in path.poses]
+            require(points, 'physical AR did not publish a path from VRPN')
+            position = points[-1].pose.position
+            require((position.x, position.y, position.z) == (8, 2.25, 3.5),
+                    'physical AR world offset was not applied once')
+            require(points[-1].header.stamp.secs > 0, 'unsynchronized source did not use the station display clock')
+            require(any(text.text == 'UAV 6' for scene in labels for entity in scene.entities for text in entity.texts),
+                    'physical AR did not publish a label for the slot')
+            require('/uav6/pose' not in probe.registry()[1], 'physical AR subscribed through local ROS')
+            physical_sub.unregister()
+            label_sub.unregister()
+            probe.rpc('DELETE', route)
+            wait(lambda: not matched(physical_pose_index), 'physical AR retained a closed Session subscription', 8)
+
         require(probe.stop() == 0, 'server Stop failed')
     except Exception:
         print('PRIVATE PROCESS LOG:\n' + probe.log_tail(), file=sys.stderr)

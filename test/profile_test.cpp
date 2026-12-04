@@ -390,6 +390,33 @@ TEST(InstanceInput, GazeboUsesSelectedRemoteOrLocallyResolvedTracker) {
   EXPECT_EQ(hybrid.robots.at("uav2").ar_pose_topic,"/vrpn_client_node_simulation/tracker_uav2/pose");
 }
 
+TEST(InstanceInput, PhysicalArUsesFrozenStationTracker) {
+  auto value = envelope();
+  addRobot(value, fullRobot("uav6"), "px4-multirotor-physical-vrpn", "/uav6/pose");
+  auto& context = value["context"];
+  context["runMode"] = "physical";
+  context["zenoh"]["endpoint"] = "udp/192.0.2.10:7448?rel=1";
+  context["localizationOffset"] = parseJson(R"({"x":2,"y":-3,"z":0.5})");
+  auto& params = context["robots"][0]["profile"]["parameters"];
+  params["localization_source"] = "physical";
+  params["mocap_rigid_body"] = "uav14";
+  params["mocap_sensor"] = "0";
+  auto& sources = value["settings"]["robotProfiles"]["uav6"]["state"]["sources"];
+  sources["pose"] = parseJson(R"({"connect":"udp/192.0.2.1:7448","key":"run/uav6/fused"})");
+  sources["arPose"] = parseJson(R"({"connect":"udp/192.0.2.1:7448","key":"run/uav6/measurement"})");
+
+  const auto profile = projectInstanceInput(value).robots.at("uav6");
+  const auto& raw = profile.remote_sources.at("arPose");
+  EXPECT_EQ(raw.endpoint, "udp/192.0.2.10:7448?rel=1");
+  EXPECT_EQ(raw.key, "xgc2/localization/vrpn/v1/706879736963616c/7561763134/0/pose");
+  EXPECT_TRUE(raw.vrpn_pose);
+  EXPECT_EQ(profile.remote_sources.at("pose").key, "run/uav6/fused");
+  EXPECT_EQ(profile.world_offset, (std::array<double, 3>{{2, -3, 0.5}}));
+  EXPECT_TRUE(profile.ar_pose_topic.empty());
+  EXPECT_EQ(profile.ar_path_topic, "ar_path");
+  EXPECT_EQ(parseRobotProfile("uav6", profile.json()), profile);
+}
+
 TEST(InstanceInput, GazeboSelectedRemoteCanonicalPoseIsNotReplacedByOldVrpnTopic) {
   auto value=envelope();
   addRobot(value,fullRobot("uav1"),"px4-multirotor.gazebo.vrpn","/uav1/pose");
