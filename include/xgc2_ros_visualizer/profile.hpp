@@ -50,6 +50,7 @@ struct PublicationProfile {
 // One exact remote source. Missing entries select the existing local ROS topic.
 struct RemoteSource {
   std::string endpoint, key;
+  bool vrpn_pose{false};
 };
 
 // Everything the visualizer needs to draw one robot, fully resolved. A profile

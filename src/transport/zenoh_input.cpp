@@ -53,16 +53,16 @@ void onSample(z_loaned_sample_t* sample,void* context) noexcept {
 }
 void onDrop(void* context) { delete static_cast<CallbackState*>(context); }
 }
-void validateZenohSource(const std::string& endpoint,const std::string& key) {
-  // Keep the product's explicit UDP/host/port requirement. Metadata after '?'
-  // is left untouched for the existing Session constructor/open to interpret
-  // through the Zenoh SDK; there is no metadata whitelist or generic parser.
-  static const std::regex address("^udp/([A-Za-z0-9_.-]+|\\[[0-9A-Fa-f:]+\\]):([0-9]{1,5})$");
+void validateZenohSource(const std::string& endpoint,const std::string& key, bool allow_tcp) {
+  // The station router can use TCP. Other display transports keep the UDP contract.
+  static const std::regex address("^(udp|tcp)/([A-Za-z0-9_.-]+|\\[[0-9A-Fa-f:]+\\]):([0-9]{1,5})$");
   const std::string address_part=endpoint.substr(0,endpoint.find('?'));
   std::smatch match;
-  if(endpoint.size()>255 || !std::regex_match(address_part,match,address))
-    throw std::invalid_argument("Zenoh connect must be an explicit UDP address and port");
-  const auto port=std::stoul(match[2].str());
+  if(endpoint.size()>255 || !std::regex_match(address_part,match,address) ||
+      (!allow_tcp && match[1] != "udp"))
+    throw std::invalid_argument(allow_tcp ? "Zenoh connect must be an explicit TCP or UDP address and port"
+                                         : "Zenoh connect must be an explicit UDP address and port");
+  const auto port=std::stoul(match[3].str());
   if(port==0 || port>65535) throw std::invalid_argument("Zenoh connect port is invalid");
   if(key.empty() || key.size()>512 || key.find('*')!=std::string::npos) throw std::invalid_argument("Zenoh key must be exact");
   z_view_keyexpr_t expression;
@@ -76,8 +76,8 @@ struct ZenohInput::Impl {
 ZenohInput::ZenohInput(std::unique_ptr<Impl> impl):impl_(std::move(impl)) {}
 ZenohInput::~ZenohInput()=default;
 std::unique_ptr<ZenohInput> ZenohInput::open(const std::string& endpoint,const std::string& key,
-                                             std::size_t max_bytes,Callback callback) {
-  validateZenohSource(endpoint,key);
+                                             std::size_t max_bytes,Callback callback,bool allow_tcp) {
+  validateZenohSource(endpoint,key,allow_tcp);
   if(!callback || !max_bytes) throw std::invalid_argument("Zenoh input requires a callback and a byte limit");
   auto session=sessionFor(endpoint);
   z_view_keyexpr_t expression;

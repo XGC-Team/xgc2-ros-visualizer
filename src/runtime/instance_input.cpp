@@ -1,5 +1,6 @@
 #include <xgc2_ros_visualizer/instance_input.hpp>
 #include "../transport/zenoh_input.hpp"
+#include "../transport/vrpn_pose_input.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <climits>
@@ -75,6 +76,18 @@ std::string frozenProfileID(const Json::Value* robot) {
   if(!robot||!(*robot)["profile"].isObject())return "";
   return optionalText((*robot)["profile"]["id"],"profile.id");
 }
+void applyPhysicalArOffset(Json::Value& state, const Json::Value& context) {
+  const auto& offset = context["localizationOffset"];
+  Json::Value values(Json::arrayValue);
+  for (const char* axis : {"x", "y", "z"}) {
+    const auto& coordinate = offset[axis];
+    if (!coordinate.isNumeric() || coordinate.isBool() || !std::isfinite(coordinate.asDouble()))
+      throw std::invalid_argument("AR localization offset must be finite");
+    values.append(coordinate);
+  }
+  state["worldOffset"] = values;
+}
+
 void arSource(Json::Value& profile, const Json::Value& robot, const Json::Value& context) {
   const auto mode = text(context["runMode"], "context.runMode");
   const auto source = mode == "hybrid" ? text(robot["hybridSource"], "Robot hybridSource") : mode;
@@ -93,6 +106,22 @@ void arSource(Json::Value& profile, const Json::Value& robot, const Json::Value&
     throw std::invalid_argument("path must be an object");
   if (profile["state"].isNull()) profile["state"] = Json::Value(Json::objectValue);
   auto& state = profile["state"];
+  if (source == "physical" && !state.isMember("arPoseTopic")) {
+    const auto router = optionalText(context["zenoh"]["endpoint"], "zenoh.endpoint");
+    const auto localization = frozenProfileParameter(frozen, "localization_source");
+    const auto tracker = frozenProfileParameter(frozen, "mocap_rigid_body");
+    const auto sensor = frozenProfileParameter(frozen, "mocap_sensor");
+    if (!router.empty() && !localization.empty() && !tracker.empty() && !sensor.empty()) {
+      Json::Value raw(Json::objectValue);
+      raw["connect"] = router;
+      raw["key"] = vrpnPoseKey(localization, tracker, sensor);
+      raw["encoding"] = "vrpn-pose";
+      state["sources"]["arPose"] = std::move(raw);
+      profile["path"]["arTopic"] = "ar_path";
+      applyPhysicalArOffset(state, context);
+      return;
+    }
+  }
   // An explicitly selected remote AR stream is already the declared display
   // source for either simulator. It is not a local VRPN subscription, it
   // needs no invented tracker, and it owns its coordinate transformation.
@@ -155,15 +184,7 @@ void arSource(Json::Value& profile, const Json::Value& robot, const Json::Value&
   // Apply the authored transform once for a local raw physical AR source.
   // Remote, simulation and already-projected sources never infer one.
   if ((source == "physical" || rotor) && !projected_zenoh_pose) {
-    const auto& offset = context["localizationOffset"];
-    Json::Value values(Json::arrayValue);
-    for (int i = 0; i < 3; ++i) {
-      const auto& v = offset[i == 0 ? "x" : i == 1 ? "y" : "z"];
-      if (!v.isNumeric() || v.isBool() || !std::isfinite(v.asDouble()))
-        throw std::invalid_argument("AR localization offset must be finite");
-      values.append(v);
-    }
-    state["worldOffset"] = values;
+    applyPhysicalArOffset(state, context);
   }
 }
 long slotNumber(const std::string& name) {

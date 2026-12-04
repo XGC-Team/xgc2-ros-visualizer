@@ -124,6 +124,7 @@ Json::Value RobotProfile::json() const {
     for (const auto& entry : remote_sources) {
       state["sources"][entry.first]["connect"] = entry.second.endpoint;
       state["sources"][entry.first]["key"] = entry.second.key;
+      if (entry.second.vrpn_pose) state["sources"][entry.first]["encoding"] = "vrpn-pose";
     }
   }
   result["frames"]["world"] = frame_id;
@@ -224,10 +225,13 @@ RobotProfile parseRobotProfile(const std::string& id, const Json::Value& documen
     for (const auto& name:sources.getMemberNames()) {
       const auto& source=sources[name];
       if (!allowed.count(name) || !source.isObject() ||
-          source.getMemberNames().size()!=2 || !source["connect"].isString() || !source["key"].isString())
+          !source["connect"].isString() || !source["key"].isString())
         throw std::invalid_argument("invalid state.sources entry");
-      RemoteSource remote{source["connect"].asString(),source["key"].asString()};
-      validateZenohSource(remote.endpoint,remote.key);
+      const bool vrpn_pose = name == "arPose" && source["encoding"] == "vrpn-pose";
+      if (source.size() != (vrpn_pose ? 3U : 2U))
+        throw std::invalid_argument("invalid state.sources entry");
+      RemoteSource remote{source["connect"].asString(),source["key"].asString(),vrpn_pose};
+      validateZenohSource(remote.endpoint,remote.key,vrpn_pose);
       result.remote_sources.emplace(name,std::move(remote));
     }
   }
@@ -352,7 +356,13 @@ std::string remoteEndpoint(const InstanceSpec& spec) {
     if(!listen.empty() && listen!=value) throw std::invalid_argument("all remote inputs must share one Zenoh connect endpoint");
     listen=value;
   };
-  for(const auto& robot:spec.robots) for(const auto& entry:robot.second.remote_sources) add(entry.second.endpoint);
+  for (const auto& robot : spec.robots) {
+    for (const auto& entry : robot.second.remote_sources) {
+      // Frozen physical AR uses the station VRPN router. Returned robot
+      // observations and relays continue to share their display endpoint.
+      if (!entry.second.vrpn_pose) add(entry.second.endpoint);
+    }
+  }
   for(const auto& relay:spec.scene.relays) add(relay.zenoh_endpoint);
   return listen;
 }

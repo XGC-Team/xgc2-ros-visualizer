@@ -7,6 +7,30 @@ pkg_check_modules(JSONCPP REQUIRED IMPORTED_TARGET jsoncpp)
 find_package(Threads REQUIRED)
 find_package(XgcXrpc 0.2 CONFIG REQUIRED COMPONENTS http)
 find_package(zenohc 1.10.2 EXACT CONFIG REQUIRED)
+find_package(Protobuf REQUIRED)
+find_package(xgc2_protobuf CONFIG REQUIRED)
+find_package(xgc2_vrpn_zenoh CONFIG REQUIRED)
+
+set(vrpn_proto_dir "${CMAKE_CURRENT_BINARY_DIR}/vrpn_proto")
+set(vrpn_proto_files
+  "${XGC2_VRPN_ZENOH_PROTO_ROOT}/xgc2/vrpn_zenoh/v1/tracker.proto"
+  "${XGC2_PROTOBUF_PROTO_ROOT}/xgc/v1/message.proto"
+  "${XGC2_PROTOBUF_PROTO_ROOT}/xgc/semantic/common/v1/types.proto")
+set(vrpn_proto_sources
+  "${vrpn_proto_dir}/xgc2/vrpn_zenoh/v1/tracker.pb.cc"
+  "${vrpn_proto_dir}/xgc/v1/message.pb.cc"
+  "${vrpn_proto_dir}/xgc/semantic/common/v1/types.pb.cc")
+set(vrpn_proto_headers
+  "${vrpn_proto_dir}/xgc2/vrpn_zenoh/v1/tracker.pb.h"
+  "${vrpn_proto_dir}/xgc/v1/message.pb.h"
+  "${vrpn_proto_dir}/xgc/semantic/common/v1/types.pb.h")
+add_custom_command(
+  OUTPUT ${vrpn_proto_sources} ${vrpn_proto_headers}
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${vrpn_proto_dir}"
+  COMMAND protobuf::protoc "--cpp_out=${vrpn_proto_dir}"
+    "-I${XGC2_VRPN_ZENOH_PROTO_ROOT}" "-I${XGC2_PROTOBUF_PROTO_ROOT}" ${vrpn_proto_files}
+  DEPENDS ${vrpn_proto_files}
+  VERBATIM)
 catkin_package(INCLUDE_DIRS include LIBRARIES xgc2_ros_visualizer_contract xgc2_ros_visualizer_runtime
   CATKIN_DEPENDS roscpp roslib urdf sensor_msgs nav_msgs geometry_msgs foxglove_msgs mavros_msgs
   std_msgs rosgraph_msgs tf2_ros visualization_msgs DEPENDS JSONCPP)
@@ -22,7 +46,8 @@ target_compile_features(xgc2_ros_visualizer_rpc PRIVATE cxx_std_17)
 target_link_libraries(xgc2_ros_visualizer_rpc PRIVATE XgcXrpc::http)
 add_library(xgc2_ros_visualizer_runtime SHARED src/runtime/config.cpp src/runtime/profile.cpp src/runtime/instance_input.cpp
   src/runtime/input_pool.cpp src/runtime/descriptions.cpp src/runtime/member.cpp src/transport/zenoh_input.cpp src/runtime/instance.cpp src/relay/relay.cpp src/server/server.cpp
-  src/render/robots/fs150_uav_visualizer.cpp src/render/robots/scout_ugv_visualizer.cpp src/render/robots/mecanum_ugv_visualizer.cpp)
+  src/render/robots/fs150_uav_visualizer.cpp src/render/robots/scout_ugv_visualizer.cpp src/render/robots/mecanum_ugv_visualizer.cpp
+  src/transport/vrpn_pose_input.cpp ${vrpn_proto_sources} ${vrpn_proto_headers})
 foreach(target xgc2_ros_visualizer_contract xgc2_ros_visualizer_rpc xgc2_ros_visualizer_runtime)
   target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
   target_include_directories(${target} PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -33,7 +58,9 @@ foreach(target xgc2_ros_visualizer_contract xgc2_ros_visualizer_runtime)
   target_compile_features(${target} PUBLIC cxx_std_14)
 endforeach()
 target_link_libraries(xgc2_ros_visualizer_contract PUBLIC ${catkin_LIBRARIES})
-target_link_libraries(xgc2_ros_visualizer_runtime PUBLIC xgc2_ros_visualizer_contract ${catkin_LIBRARIES} PRIVATE zenohc::static)
+target_include_directories(xgc2_ros_visualizer_runtime PRIVATE "${vrpn_proto_dir}")
+target_link_libraries(xgc2_ros_visualizer_runtime PUBLIC xgc2_ros_visualizer_contract ${catkin_LIBRARIES}
+  PRIVATE zenohc::static protobuf::libprotobuf)
 add_dependencies(xgc2_ros_visualizer_contract ${catkin_EXPORTED_TARGETS})
 add_dependencies(xgc2_ros_visualizer_runtime ${catkin_EXPORTED_TARGETS})
 add_executable(xgc2_ros_visualizer_node src/main.cpp src/server/routes.cpp src/layout/rviz_layout.cpp)

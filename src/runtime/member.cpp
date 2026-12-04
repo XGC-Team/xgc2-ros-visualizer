@@ -4,6 +4,7 @@
 #include "../transport/demand.hpp"
 #include "../transport/source_gate.hpp"
 #include "../transport/ros_wire.hpp"
+#include "../transport/vrpn_pose_input.hpp"
 #include <boost/make_shared.hpp>
 #include <xgc2_ros_visualizer/source_history.hpp>
 #include <algorithm>
@@ -150,18 +151,18 @@ class Member::Impl {
   }
   template<class Message, class Callback>
   void subscribeInput(ros::NodeHandle& node, const std::string& source,
-                      const std::string& topic, Callback callback) {
+                      const std::string& topic, Callback callback,
+                      bool (*decode)(const std::uint8_t*, std::size_t, Message*) = decodeMemberWire<Message>) {
     const auto remote=profile.remote_sources.find(source);
     if (remote==profile.remote_sources.end()) {
       subscribers.push_back(node.subscribe<Message>(topic,1,callback,ros::VoidConstPtr(),ros::TransportHints().tcpNoDelay()));
     } else {
-      auto gate=std::make_shared<SourceGate>([endpoint=remote->second.endpoint,key=remote->second.key,
-          callback]() -> std::shared_ptr<void> {
-        return std::shared_ptr<ZenohInput>(ZenohInput::open(endpoint,key,kMaxMemberWireBytes,
-            [callback](const std::uint8_t* bytes,std::size_t size) {
+      auto gate=std::make_shared<SourceGate>([input=remote->second,callback,decode]() -> std::shared_ptr<void> {
+        return std::shared_ptr<ZenohInput>(ZenohInput::open(input.endpoint,input.key,kMaxMemberWireBytes,
+            [callback,decode](const std::uint8_t* bytes,std::size_t size) {
               auto message=boost::make_shared<Message>();
-              if (decodeMemberWire(bytes,size,message.get())) callback(typename Message::ConstPtr(message));
-            }));
+              if (decode(bytes,size,message.get())) callback(typename Message::ConstPtr(message));
+            }, input.vrpn_pose));
       });
       remote_demand->add(source,gate);
     }
@@ -181,15 +182,17 @@ class Member::Impl {
       std::lock_guard<std::mutex> lock(data->mutex);value.revision=data->state.pose.revision+1;data->state.pose=value;
       if(record)data->path.append(value.stamp,path_pose);
     });
-    if (!profile.ar_pose_topic.empty() || profile.remote_sources.count("arPose") != 0) {
+    const auto ar_source = profile.remote_sources.find("arPose");
+    if (!profile.ar_pose_topic.empty() || ar_source != profile.remote_sources.end()) {
       const auto offset=profile.world_offset;
+      const bool vrpn_pose = ar_source != profile.remote_sources.end() && ar_source->second.vrpn_pose;
       subscribeInput<geometry_msgs::PoseStamped>(node,"arPose",profile.ar_pose_topic,[data,offset](const geometry_msgs::PoseStampedConstPtr& msg) {
         if (!finite(msg->pose)) return;
         PoseValue value;value.available=true;value.frame=1;value.pose=applyExperimentWorldOffsetOnce(msg->pose,offset);value.stamp=msg->header.stamp;
         if (!finite(value.pose)) return;
         std::lock_guard<std::mutex> lock(data->mutex);value.revision=data->state.ar.revision+1;data->state.ar=value;
         data->ar_path.append(value.stamp,value.pose);
-      });
+      }, vrpn_pose ? decodeVrpnPose : decodeMemberWire<geometry_msgs::PoseStamped>);
     }
     if (kind==RobotModelKind::kFs150) {
       subscribeInput<mavros_msgs::State>(node,"state",space+"/mavros/state",[data](const mavros_msgs::StateConstPtr& msg) {

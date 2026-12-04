@@ -56,6 +56,7 @@ if [[ "$XGC2_EXTERNAL_ZENOHC" != 1 ]]; then
   apt-get install -y --no-install-recommends xgc2-zenoh=1.10.2-1~focal
 fi
 apt-get install -y --no-install-recommends ros-noetic-xgc2-fs150-description ros-noetic-xgc2-scout-description ros-noetic-xgc2-mecanum-description libxgc2-xrpc-dev
+apt-get install -y --no-install-recommends libprotobuf-dev protobuf-compiler xgc2-protobuf-dev xgc2-vrpn-zenoh-dev
 chown "${HOST_UID}:${HOST_GID}" /work /out
 python3 -c 'import os,sys; os.setgid(int(os.environ["HOST_GID"])); os.setuid(int(os.environ["HOST_UID"])); os.execvp("bash", ["bash", "-c", sys.argv[1]])' '
 set -eo pipefail
